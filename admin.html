@@ -29,6 +29,7 @@
         const dbRefIncidencias = ref(db, 'incidencias_global');
         const dbRefBateria = ref(db, 'baterias_operarios');
         const dbRefMensajes = ref(db, 'mensajes');
+        const dbRefUsuariosActivos = ref(db, 'usuarios_activos');
         const dbRefConfigPendientes = ref(db, 'configuracion/enviarPendientes'); 
 
         let dataMaestro = [];
@@ -36,6 +37,8 @@
         let listaIncidenciasGlobal = [];
         let bateriasGlobal = {}; 
         let mensajesGlobal = {};
+        let usuariosOnlineGlobal = {};
+        let usuariosConRegistrosGlobal = [];
         let usuariosActivosGlobal = []; 
 
         let filtroEstadoGlobal = 'todos';
@@ -93,18 +96,19 @@
             }, 300);
         });
 
+        onValue(dbRefUsuariosActivos, (snapshot) => {
+            usuariosOnlineGlobal = snapshot.val() || {};
+            renderListaOperadores();
+        });
+
         onValue(dbRefBateria, (snapshot) => {
             bateriasGlobal = snapshot.val() || {};
-            if(Object.keys(rawRegistrosGlobal).length > 0) {
-                renderMonitorAgrupado();
-            }
+            renderListaOperadores();
         });
 
         onValue(dbRefMensajes, (snapshot) => {
             mensajesGlobal = snapshot.val() || {};
-            if(Object.keys(rawRegistrosGlobal).length > 0) {
-                renderMonitorAgrupado();
-            }
+            renderListaOperadores();
         });
 
         onValue(dbRefIncidencias, (snapshot) => {
@@ -136,37 +140,87 @@
             `).join('');
         };
 
-        function renderMonitorAgrupado() {
-            const listaRaw = Object.values(rawRegistrosGlobal);
-            
-            const setUsuariosUnicos = new Set();
-            listaRaw.forEach(reg => {
-                if(reg.usuario) setUsuariosUnicos.add(reg.usuario);
-            });
-            const arrUsuariosUnicos = Array.from(setUsuariosUnicos);
-            usuariosActivosGlobal = arrUsuariosUnicos; 
+        function obtenerMapaOnlineUpper() {
+            const mapa = new Map();
+            for (const key in usuariosOnlineGlobal) {
+                const val = usuariosOnlineGlobal[key];
+                if (val) {
+                    mapa.set(String(key).trim().toUpperCase(), val);
+                }
+            }
+            return mapa;
+        }
 
-            document.getElementById('countUsuarios').innerText = arrUsuariosUnicos.length;
-            
-            document.getElementById('listaUsuariosRegistrados').innerHTML = arrUsuariosUnicos.length > 0 
-                ? arrUsuariosUnicos.map(u => {
-                    const isSelected = filtroUsuarioGlobal === u;
+        // Actualiza exclusivamente la sección de operadores sin redibujar la tabla principal
+        function renderListaOperadores() {
+            const onlineMap = obtenerMapaOnlineUpper();
+            const mapaUsuarios = new Map();
+
+            usuariosConRegistrosGlobal.forEach(u => {
+                const limpio = String(u || '').trim();
+                if (!limpio) return;
+                const upper = limpio.toUpperCase();
+                if (!mapaUsuarios.has(upper)) mapaUsuarios.set(upper, limpio);
+            });
+
+            for (const [upper] of onlineMap.entries()) {
+                if (!mapaUsuarios.has(upper)) mapaUsuarios.set(upper, upper);
+            }
+
+            // Ordenar: primero conectados en vivo (🟢), luego desconectados (⚪)
+            const listaOrdenada = Array.from(mapaUsuarios.entries())
+                .sort((a, b) => {
+                    const onA = onlineMap.has(a[0]) ? 1 : 0;
+                    const onB = onlineMap.has(b[0]) ? 1 : 0;
+                    if (onA !== onB) return onB - onA;
+                    return a[1].localeCompare(b[1]);
+                })
+                .map(entry => entry[1]);
+
+            usuariosActivosGlobal = listaOrdenada;
+
+            const totalOnline = onlineMap.size;
+            document.getElementById('countUsuarios').innerText = listaOrdenada.length;
+            const elOnline = document.getElementById('countOnlineLabel');
+            if (elOnline) {
+                elOnline.innerText = `🟢 ${totalOnline} en línea`;
+                elOnline.style.color = totalOnline > 0 ? 'var(--success)' : '#94a3b8';
+            }
+
+            const bateriasUpper = new Map();
+            for (const k in bateriasGlobal) {
+                if (bateriasGlobal[k]) {
+                    bateriasUpper.set(String(k).toUpperCase(), bateriasGlobal[k]);
+                }
+            }
+
+            document.getElementById('listaUsuariosRegistrados').innerHTML = listaOrdenada.length > 0 
+                ? listaOrdenada.map(u => {
+                    const uUpper = u.toUpperCase();
+                    const isSelected = filtroUsuarioGlobal.toUpperCase() === uUpper;
                     const opacity = (filtroUsuarioGlobal === 'todos' || isSelected) ? '1' : '0.4';
                     
-                    let infoBateria = '';
-                    const keyBateria = Object.keys(bateriasGlobal).find(k => String(k).toUpperCase() === String(u).toUpperCase());
+                    const onlineVal = onlineMap.get(uUpper);
+                    const isOnline = onlineVal !== undefined;
+                    const appDetalle = (onlineVal && typeof onlineVal === 'object' && onlineVal.app) ? ` (${onlineVal.app})` : '';
+                    const dotHtml = isOnline
+                        ? `<span style="font-size:0.65rem; line-height:1;" title="Conectado en vivo${appDetalle}">🟢</span>`
+                        : `<span style="font-size:0.65rem; line-height:1; opacity:0.55;" title="Desconectado">⚪</span>`;
 
-                    if(keyBateria && bateriasGlobal[keyBateria]) {
-                        const nivel = Math.round(bateriasGlobal[keyBateria].nivel * 100);
-                        const icono = bateriasGlobal[keyBateria].cargando ? '⚡' : (nivel <= 20 ? '🪫' : '🔋');
+                    let infoBateria = '';
+                    const batData = bateriasUpper.get(uUpper);
+                    if(batData) {
+                        const nivel = Math.round(batData.nivel * 100);
+                        const icono = batData.cargando ? '⚡' : (nivel <= 20 ? '🪫' : '🔋');
                         const colorTexto = nivel <= 20 ? '#e71d36' : '#666'; 
                         infoBateria = `<span style="font-size:0.75rem; color:${colorTexto}; margin-left:6px; font-weight:normal;">${icono} ${nivel}%</span>`;
                     }
 
                     let iconMsg = '✉';
                     let titleMsg = `Enviar mensaje directo a ${u}`;
-                    if (mensajesGlobal[u]) {
-                        if (mensajesGlobal[u].leido) {
+                    const msgObj = mensajesGlobal[u] || mensajesGlobal[uUpper];
+                    if (msgObj) {
+                        if (msgObj.leido) {
                             iconMsg = '✅';
                             titleMsg = `Mensaje Leído. Enviar nuevo a ${u}`;
                         } else {
@@ -175,12 +229,23 @@
                         }
                     }
 
-                    return `<span class="user-pill user-filter-btn" style="cursor:pointer; transition: opacity 0.3s; opacity: ${opacity}; display:inline-flex; align-items:center; gap:5px;">
-                        <span onclick="setFiltroUsuario('${u}')" title="Filtrar por ${u}">${u}${infoBateria}</span>
+                    return `<span class="user-pill user-filter-btn" data-user="${u}" style="cursor:pointer; transition: opacity 0.3s; opacity: ${opacity}; display:inline-flex; align-items:center; gap:5px;">
+                        <span onclick="setFiltroUsuario('${u}')" title="Filtrar por ${u}${isOnline ? ' - En línea' + appDetalle : ' - Desconectado'}" style="display:inline-flex; align-items:center; gap:4px;">${dotHtml}${u}${infoBateria}</span>
                         <button onclick="abrirModalMensaje('${u}')" style="border:none; background:none; cursor:pointer; font-size:1.1rem; padding:0; line-height:1;" title="${titleMsg}">${iconMsg}</button>
                     </span>`;
                 }).join('')
                 : '<span style="color:#888; font-size:0.85rem;">Ningún usuario registrado aún</span>';
+        }
+
+        function renderMonitorAgrupado() {
+            const listaRaw = Object.values(rawRegistrosGlobal);
+            
+            const setUsuariosUnicos = new Set();
+            listaRaw.forEach(reg => {
+                if(reg.usuario) setUsuariosUnicos.add(reg.usuario);
+            });
+            usuariosConRegistrosGlobal = Array.from(setUsuariosUnicos);
+            renderListaOperadores();
 
             const agrupados = {};
             listaRaw.forEach(reg => {
@@ -390,7 +455,8 @@
                 if (filtroUsuarioGlobal === 'todos') {
                     btn.style.opacity = '1';
                 } else {
-                    btn.style.opacity = btn.innerText.toUpperCase().startsWith(filtroUsuarioGlobal.toUpperCase()) ? '1' : '0.4';
+                    const userBtn = (btn.dataset.user || btn.innerText).toUpperCase();
+                    btn.style.opacity = userBtn === filtroUsuarioGlobal.toUpperCase() ? '1' : '0.4';
                 }
             });
             ejecutarFiltro();
@@ -740,8 +806,12 @@
             document.getElementById('misionNom').innerText = nom || '---';
             
             const select = document.getElementById('misionOperario');
+            const onlineMap = obtenerMapaOnlineUpper();
             select.innerHTML = usuariosActivosGlobal.length > 0 
-                ? '<option value="">-- Elige un Operario --</option>' + usuariosActivosGlobal.map(u => `<option value="${u}">${u}</option>`).join('')
+                ? '<option value="">-- Elige un Operario --</option>' + usuariosActivosGlobal.map(u => {
+                    const isOnline = onlineMap.has(u.toUpperCase());
+                    return `<option value="${u}">${isOnline ? '🟢' : '⚪'} ${u}${isOnline ? ' (En línea)' : ' (Desconectado)'}</option>`;
+                }).join('')
                 : '<option value="">No hay operarios activos</option>';
                 
             document.getElementById('modalMisionAdmin').style.display = 'flex';
@@ -1548,7 +1618,11 @@
             <span>SKU PENDIENTES</span><h2 id="pendientes">0</h2>
         </div>
         <div class="stat-card" style="border-color: var(--danger);"><span>Fuera de Stock (SKU)</span><h2 id="countInc">0</h2></div>
-        <div class="stat-card" style="border-color: var(--success);"><span>Usuarios Registrados</span><h2 id="countUsuarios">0</h2></div>
+        <div class="stat-card" style="border-color: var(--success);">
+            <span>Usuarios Registrados</span>
+            <h2 id="countUsuarios">0</h2>
+            <small id="countOnlineLabel" style="display:block; font-size:0.78rem; color:#94a3b8; font-weight:bold; margin-top:4px;">🟢 0 en línea</small>
+        </div>
     </div>
 
     <div class="main-grid">
