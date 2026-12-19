@@ -359,6 +359,93 @@
             alert(`✅ Se han eliminado correctamente los registros para volver a contar.`);
         };
 
+        // Descarga individual por categoría directamente desde memoria (sin lecturas extra a Firebase)
+        window.descargarCategoriaReconteo = async (categoria, event) => {
+            event.stopPropagation();
+
+            const btn = event.currentTarget;
+            const originalText = btn ? btn.innerHTML : '';
+
+            let listaCategoria = listaDescuadradosGlobal.filter(reg => {
+                if (categoria === 'resueltos') return reg.difFinal === 0;
+                if (categoria === 'confirmados') return reg.difFinal !== 0 && reg.difFinal !== "-";
+                if (categoria === 'nocoinciden') return reg.fisico2 !== "-" && reg.fisico1 !== reg.fisico2;
+                return false;
+            });
+
+            if (listaCategoria.length === 0) {
+                alert("No hay registros en esta categoría para descargar.");
+                return;
+            }
+
+            if (colOrdenActual) {
+                listaCategoria.sort((a, b) => {
+                    let valA = a[colOrdenActual];
+                    let valB = b[colOrdenActual];
+
+                    if (valA === "-" || valA === "Pendiente") valA = ordenAscendente ? 999999999 : -999999999;
+                    if (valB === "-" || valB === "Pendiente") valB = ordenAscendente ? 999999999 : -999999999;
+
+                    let numA = Number(valA);
+                    let numB = Number(valB);
+
+                    if (!isNaN(numA) && !isNaN(numB)) {
+                        return ordenAscendente ? numA - numB : numB - numA;
+                    } else {
+                        let strA = String(valA).toLowerCase();
+                        let strB = String(valB).toLowerCase();
+                        if (strA < strB) return ordenAscendente ? -1 : 1;
+                        if (strA > strB) return ordenAscendente ? 1 : -1;
+                        return 0;
+                    }
+                });
+            }
+
+            const configCategorias = {
+                resueltos: { hoja: "Descuadre Resuelto", archivo: "Reporte_Descuadre_Resuelto.xlsx" },
+                confirmados: { hoja: "Descuadre Confirmado", archivo: "Reporte_Descuadre_Confirmado.xlsx" },
+                nocoinciden: { hoja: "No Coincide 1er Conteo", archivo: "Reporte_No_Coincide_1er_Conteo.xlsx" }
+            };
+            const cfg = configCategorias[categoria];
+            if (!cfg) return;
+
+            if (btn) {
+                btn.innerHTML = "⏳";
+                btn.style.pointerEvents = "none";
+                btn.style.opacity = "0.6";
+            }
+
+            await new Promise(r => setTimeout(r, 30));
+
+            try {
+                const data = [["Op. 1er Conteo", "Código", "Ubicación", "Stock", "1er Conteo", "Reconteo Final", "Dif. Final", "Operador Reconteo"]];
+                for (let i = 0; i < listaCategoria.length; i++) {
+                    const reg = listaCategoria[i];
+                    data.push([
+                        reg.usuario1,
+                        reg.cod,
+                        reg.pos,
+                        reg.teorico,
+                        reg.fisico1,
+                        reg.fisico2,
+                        reg.difFinal,
+                        reg.usuario
+                    ]);
+                }
+
+                const ws = XLSX.utils.aoa_to_sheet(data);
+                const wb = XLSX.utils.book_new();
+                XLSX.utils.book_append_sheet(wb, ws, cfg.hoja);
+                XLSX.writeFile(wb, cfg.archivo);
+            } finally {
+                if (btn) {
+                    btn.innerHTML = originalText;
+                    btn.style.pointerEvents = "auto";
+                    btn.style.opacity = "1";
+                }
+            }
+        };
+
         window.setFiltroEstadoReconteo = (estado) => {
             filtroEstadoReconteo = filtroEstadoReconteo === estado ? 'todos' : estado; 
             
@@ -608,10 +695,25 @@
         
         /* --- ESTILOS MINI DASHBOARD RECONTEO --- */
         .mini-dashboard { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 15px; }
-        .mini-card { flex: 1; padding: 10px; border-radius: 8px; text-align: center; font-weight: bold; font-size: 0.85rem; cursor:pointer; transition: opacity 0.3s; position: relative; }
+        .mini-card { flex: 1; min-width: 240px; padding: 10px 68px; box-sizing: border-box; border-radius: 8px; text-align: center; font-weight: bold; font-size: 0.85rem; cursor:pointer; transition: opacity 0.3s; position: relative; }
         .mc-resueltos { background: #e6f9f7; color: var(--success); border: 1px solid #c0f0eb; }
         .mc-confirmados { background: #fff4cc; color: var(--warning); border: 1px solid #ffe680; }
         .mc-nocoinciden { background: #f3e8ff; color: var(--purple); border: 1px solid #d8b4fe; }
+
+        .btn-mini-dl {
+            position: absolute;
+            right: 38px;
+            top: 50%;
+            transform: translateY(-50%);
+            background: transparent;
+            border: none;
+            font-size: 1.1rem;
+            cursor: pointer;
+            transition: transform 0.2s;
+        }
+        .btn-mini-dl:hover {
+            transform: translateY(-50%) scale(1.2);
+        }
 
         .btn-mini-del {
             position: absolute;
@@ -626,6 +728,11 @@
         }
         .btn-mini-del:hover {
             transform: translateY(-50%) scale(1.2);
+        }
+
+        @media (max-width: 768px) {
+            body { padding: 10px; }
+            .mini-card { flex: 1 1 100%; min-width: 0; padding: 10px 68px 10px 14px; text-align: left; }
         }
 
         /* Scrollbar personalizada para el modal */
@@ -749,14 +856,17 @@
         <div class="mini-dashboard">
             <div class="mini-card mc-resueltos" onclick="setFiltroEstadoReconteo('resueltos')" title="Filtrar Descuadres Resueltos">
                 ✅ Descuadre Resuelto <span id="countResueltos"></span>
+                <button class="btn-mini-dl" onclick="descargarCategoriaReconteo('resueltos', event)" title="Descargar Excel de Descuadres Resueltos">📥</button>
                 <button class="btn-mini-del" onclick="borrarCategoriaReconteo('resueltos', event)" title="Borrar reconteos resueltos para re-contar">🗑️</button>
             </div>
             <div class="mini-card mc-confirmados" onclick="setFiltroEstadoReconteo('confirmados')" title="Filtrar Descuadres Confirmados">
                 ⚠️ Descuadre Confirmado <span id="countConfirmados"></span>
+                <button class="btn-mini-dl" onclick="descargarCategoriaReconteo('confirmados', event)" title="Descargar Excel de Descuadres Confirmados">📥</button>
                 <button class="btn-mini-del" onclick="borrarCategoriaReconteo('confirmados', event)" title="Borrar reconteos confirmados para re-contar">🗑️</button>
             </div>
             <div class="mini-card mc-nocoinciden" onclick="setFiltroEstadoReconteo('nocoinciden')" title="Filtrar códigos que no coincidieron con el 1er conteo">
                 ❌ No Coincide 1er Conteo <span id="countNoCoincidenBtn"></span>
+                <button class="btn-mini-dl" onclick="descargarCategoriaReconteo('nocoinciden', event)" title="Descargar Excel de No Coincide 1er Conteo">📥</button>
                 <button class="btn-mini-del" onclick="borrarCategoriaReconteo('nocoinciden', event)" title="Borrar reconteos que no coinciden para re-contar">🗑️</button>
             </div>
         </div>
