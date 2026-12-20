@@ -118,11 +118,28 @@
         if (err.code == 'failed-precondition') console.warn('Persistencia habilitada solo en una pestaña activa.');
     });
 
-    let baseLocal = {}, opNombre = "";
-    let audioCtx;
+    const baseLocal = new Map();
+    let opNombre = "";
+    let audioCtx = null;
     let wakeLock = null;
     let guardandoFS = false;
-    const input = document.getElementById('scannerInput'), qInput = document.getElementById('quantityInput'), msg = document.getElementById('mensaje');
+    let ultimoTotalSkus = -1;
+    let unsubPedidos = null;
+    let unsubReset = null;
+    let unsubActivo = null;
+
+    const input = document.getElementById('scannerInput');
+    const qInput = document.getElementById('quantityInput');
+    const msg = document.getElementById('mensaje');
+    const totalSkusEl = document.getElementById('totalSkus');
+    const statusDotEl = document.getElementById('statusDot');
+
+    const actualizarEstadoRed = () => {
+        if (statusDotEl) statusDotEl.className = navigator.onLine ? 'online' : 'offline';
+    };
+    actualizarEstadoRed();
+    window.addEventListener('online', actualizarEstadoRed);
+    window.addEventListener('offline', actualizarEstadoRed);
 
     const solicitarWakeLock = async () => {
         if ('wakeLock' in navigator) {
@@ -133,34 +150,72 @@
         if (wakeLock !== null && document.visibilityState === 'visible') { solicitarWakeLock(); }
     });
 
-    let initLoad = true;
-    onSnapshot(doc(db, "config", "reset"), () => { if(!initLoad) location.reload(); initLoad = false; });
+    function iniciarSuscripcionesFirestore() {
+        if (unsubReset) { unsubReset(); unsubReset = null; }
+        if (unsubPedidos) { unsubPedidos(); unsubPedidos = null; }
+
+        let initLoad = true;
+        unsubReset = onSnapshot(doc(db, "config", "reset"), () => {
+            if (!initLoad) location.reload();
+            initLoad = false;
+        });
+
+        baseLocal.clear();
+        ultimoTotalSkus = -1;
+
+        // Actualización incremental O(1) con docChanges() en lugar de recorrer toda la colección
+        unsubPedidos = onSnapshot(collection(db, "pedidos"), (snap) => {
+            if (snap.size !== ultimoTotalSkus) {
+                ultimoTotalSkus = snap.size;
+                totalSkusEl.innerText = "📦 Total SKUs: " + snap.size;
+            }
+
+            snap.docChanges().forEach((change) => {
+                const docId = change.doc.id;
+                const keyUpper = docId.trim().toUpperCase();
+                if (change.type === "removed") {
+                    baseLocal.delete(keyUpper);
+                } else {
+                    baseLocal.set(keyUpper, { ...change.doc.data(), docId });
+                }
+            });
+
+            if (msg.innerText === "Conectando...") {
+                msg.innerText = "¡Listo para escanear!";
+                msg.className = "match";
+            }
+        });
+    }
 
     function emitirSonido(tipo) {
         if (navigator.vibrate) {
             if (tipo === 'ok') navigator.vibrate(50);
             else navigator.vibrate([100, 50, 100]);
         }
-        if (!audioCtx) return;
-        if (audioCtx.state === 'suspended') audioCtx.resume();
-        const oscillator = audioCtx.createOscillator();
-        const gainNode = audioCtx.createGain();
-        oscillator.connect(gainNode);
-        gainNode.connect(audioCtx.destination);
+        try {
+            if (!audioCtx) {
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            }
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
 
-        if (tipo === 'ok') {
-            oscillator.type = 'sine';
-            oscillator.frequency.setValueAtTime(800, audioCtx.currentTime); 
-            gainNode.gain.setValueAtTime(0.1, audioCtx.currentTime);
-            oscillator.start();
-            oscillator.stop(audioCtx.currentTime + 0.15); 
-        } else {
-            oscillator.type = 'square';
-            oscillator.frequency.setValueAtTime(300, audioCtx.currentTime); 
-            gainNode.gain.setValueAtTime(0.05, audioCtx.currentTime);
-            oscillator.start();
-            oscillator.stop(audioCtx.currentTime + 0.4); 
-        }
+            if (tipo === 'ok') {
+                oscillator.type = 'sine';
+                oscillator.frequency.setValueAtTime(800, audioCtx.currentTime); 
+                gainNode.gain.setValueAtTime(0.1, audioCtx.currentTime);
+                oscillator.start();
+                oscillator.stop(audioCtx.currentTime + 0.15); 
+            } else {
+                oscillator.type = 'square';
+                oscillator.frequency.setValueAtTime(300, audioCtx.currentTime); 
+                gainNode.gain.setValueAtTime(0.05, audioCtx.currentTime);
+                oscillator.start();
+                oscillator.stop(audioCtx.currentTime + 0.4); 
+            }
+        } catch (e) {}
     }
 
     // LÓGICA DE LOGIN CONECTADA A USUARIOS
@@ -170,8 +225,10 @@
         const msj = document.getElementById('msjErrorModal');
         const btn = document.getElementById('btnLoginOp');
 
-        if(!u || !p) return;
-        btn.innerText = "Verificando..."; btn.disabled = true;
+        if (!u || !p || btn.disabled) return;
+        msj.style.display = 'none';
+        btn.innerText = "Verificando...";
+        btn.disabled = true;
 
         try {
             const snapshot = await get(refDB(rtdb, 'usuarios_auth/' + u));
@@ -179,7 +236,9 @@
                 const userData = snapshot.val();
                 if (userData.pin === p && userData.accesos && userData.accesos.danados === true) {
                     opNombre = u;
-                    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                    if (!audioCtx) {
+                        try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+                    }
                     solicitarWakeLock();
                     
                     document.getElementById('modalOp').style.display = 'none';
@@ -187,32 +246,60 @@
                     
                     document.getElementById('infoOp').innerHTML = `👤 ${opNombre} <button onclick="cerrarSesionOp()" style="background:#dc3545; color:white; border:none; border-radius:4px; padding:4px 10px; cursor:pointer; margin-left:10px; font-weight:bold;">CERRAR SESIÓN</button>`;
                     
-                    input.disabled = false; qInput.disabled = false; input.focus();
+                    input.disabled = false;
+                    qInput.disabled = false;
+                    input.focus();
+
+                    iniciarSuscripcionesFirestore();
 
                     const refActivo = refDB(rtdb, 'usuarios_activos/' + u);
-                    set(refActivo, { app: 'Dañados', hora: new Date().toLocaleTimeString() });
+                    await set(refActivo, { app: 'Dañados', hora: new Date().toLocaleTimeString() });
                     onDisconnect(refActivo).remove();
 
-                    onValue(refActivo, (snap) => {
+                    if (unsubActivo) { unsubActivo(); unsubActivo = null; }
+                    unsubActivo = onValue(refActivo, (snap) => {
                         if (!snap.exists() && opNombre !== "") {
-                            alert("Tu sesión ha sido cerrada."); location.reload();
+                            alert("Tu sesión ha sido cerrada.");
+                            location.reload();
                         }
                     });
                 } else {
                     msj.innerText = "Credenciales incorrectas o sin permisos de Dañados";
-                    msj.style.display = 'block'; btn.innerText = "INGRESAR"; btn.disabled = false;
+                    msj.style.display = 'block';
+                    btn.innerText = "INGRESAR";
+                    btn.disabled = false;
                 }
             } else {
-                msj.innerText = "El usuario no existe"; msj.style.display = 'block'; btn.innerText = "INGRESAR"; btn.disabled = false;
+                msj.innerText = "El usuario no existe";
+                msj.style.display = 'block';
+                btn.innerText = "INGRESAR";
+                btn.disabled = false;
             }
         } catch(e) {
-            console.error(e); alert("Error al conectar"); btn.innerText = "INGRESAR"; btn.disabled = false;
+            console.error(e);
+            alert("Error al conectar");
+            btn.innerText = "INGRESAR";
+            btn.disabled = false;
         }
     }
 
     window.cerrarSesionOp = async () => {
-        if(confirm("¿Seguro que deseas cerrar sesión?")) {
-            try { await remove(refDB(rtdb, 'usuarios_activos/' + opNombre)); location.reload(); } catch(e) { location.reload(); }
+        if (confirm("¿Seguro que deseas cerrar sesión?")) {
+            const usuarioSalir = opNombre;
+            opNombre = "";
+
+            if (unsubActivo) { unsubActivo(); unsubActivo = null; }
+            if (unsubPedidos) { unsubPedidos(); unsubPedidos = null; }
+            if (unsubReset) { unsubReset(); unsubReset = null; }
+
+            if (wakeLock !== null) {
+                try { await wakeLock.release(); wakeLock = null; } catch (e) {}
+            }
+
+            try {
+                if (usuarioSalir) await remove(refDB(rtdb, 'usuarios_activos/' + usuarioSalir));
+            } catch (e) {}
+            location.reload();
         }
     }
 
@@ -249,9 +336,9 @@
     window.registrarFS = async () => {
         if (guardandoFS) return;
         const cod = document.getElementById('fsCodigo').value.trim().toUpperCase();
-        const cant = parseInt(document.getElementById('fsCantidad').value);
+        const cant = parseInt(document.getElementById('fsCantidad').value, 10);
         
-        if(!cod || isNaN(cant) || cant <= 0) {
+        if (!cod || isNaN(cant) || cant <= 0) {
             emitirSonido('error');
             return alert("Ingrese un código y una cantidad válida.");
         }
@@ -260,17 +347,19 @@
         const btnFS = document.getElementById('btnGuardarFS');
         if (btnFS) { btnFS.disabled = true; btnFS.innerText = "Guardando..."; }
 
-        const itemRef = doc(db, "pedidos", cod);
+        const existente = baseLocal.get(cod);
+        const docIdReal = existente ? existente.docId : cod;
+        const itemRef = doc(db, "pedidos", docIdReal);
         
         try {
-            if(baseLocal[cod]) {
+            if (existente) {
                 await updateDoc(itemRef, { a: increment(cant), ops: arrayUnion(opNombre) });
             } else {
                 await setDoc(itemRef, { m: 0, a: cant, ops: [opNombre], fs: true });
             }
             
             emitirSonido('ok');
-            msg.innerText = `Fuera de stock registrado: ${cod} (+${cant})`;
+            msg.innerText = `Fuera de stock registrado: ${docIdReal} (+${cant})`;
             msg.className = "warning";
             
             cerrarModalFS();
@@ -282,27 +371,29 @@
         }
     };
 
-    onSnapshot(collection(db, "pedidos"), (snap) => {
-        document.getElementById('totalSkus').innerText = "📦 Total SKUs: " + snap.size;
-        
-        baseLocal = {};
-        snap.forEach(doc => {
-            baseLocal[doc.id] = doc.data();
-        });
-
-        if (msg.innerText === "Conectando...") {
-            msg.innerText = "¡Listo para escanear!";
-            msg.className = "match"; 
-        }
-    });
-
-    input.addEventListener('keypress', (e) => { if(e.key === 'Enter' && input.value) qInput.focus(); });
+    input.addEventListener('keypress', (e) => { if(e.key === 'Enter' && input.value.trim()) qInput.focus(); });
     qInput.addEventListener('keypress', (e) => { if(e.key === 'Enter') procesarEscaneo(); });
 
     function procesarEscaneo() {
-        const cod = input.value.trim(), cant = parseInt(qInput.value) || 1, item = baseLocal[cod];
-        if(item) {
-            item.a += cant;
+        const cod = input.value.trim().toUpperCase();
+        if (!cod) return;
+
+        const qRaw = qInput.value.trim();
+        const cant = qRaw === "" ? 1 : parseInt(qRaw, 10);
+
+        if (isNaN(cant) || cant <= 0) {
+            msg.innerText = "❌ Cantidad inválida (debe ser mayor a 0)";
+            msg.className = "danger";
+            emitirSonido('error');
+            qInput.value = "";
+            qInput.focus();
+            return;
+        }
+
+        const item = baseLocal.get(cod);
+        if (item) {
+            const docIdReal = item.docId;
+            item.a = (item.a || 0) + cant;
             
             let cl = "info";
             if (item.a === item.m) cl = "match"; 
@@ -311,20 +402,26 @@
 
             emitirSonido('ok');
 
-            msg.innerText = `Procesado: ${cod} (+${cant})`;
+            msg.innerText = `Procesado: ${docIdReal} (+${cant})`;
             msg.className = cl;
             
-            updateDoc(doc(db, "pedidos", cod), { a: increment(cant), ops: arrayUnion(opNombre) });
+            updateDoc(doc(db, "pedidos", docIdReal), { a: increment(cant), ops: arrayUnion(opNombre) }).catch((err) => {
+                console.error(err);
+                const actual = baseLocal.get(cod);
+                if (actual) actual.a = Math.max(0, (actual.a || 0) - cant);
+                msg.innerText = `⚠️ Error al guardar ${docIdReal}. Reintenta.`;
+                msg.className = "danger";
+                emitirSonido('error');
+            });
         } else { 
             msg.innerText = `❌ No existe: ${cod}`; 
             msg.className = "danger"; 
             emitirSonido('error'); 
         }
-        input.value = ""; qInput.value = ""; input.focus();
+        input.value = "";
+        qInput.value = "";
+        input.focus();
     }
-
-    window.addEventListener('online', () => document.getElementById('statusDot').className = 'online');
-    window.addEventListener('offline', () => document.getElementById('statusDot').className = 'offline');
 </script>
 </body>
 </html>
