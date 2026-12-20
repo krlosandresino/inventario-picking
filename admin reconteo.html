@@ -592,7 +592,10 @@
 
         window.borrarTodoReconteo = async () => {
             if(confirm("⚠️ ¿DESEAS BORRAR TODO EL HISTORIAL DE RECONTEOS?\n\nEsto dejará en blanco la columna 'Reconteo Final'.\nTranquilo, tu 1er conteo NO se verá afectado.")) {
-                await remove(dbRefReconteo);
+                await Promise.all([
+                    remove(dbRefReconteo),
+                    remove(ref(db, 'en_conteo_reconteo'))
+                ]);
                 alert("Todos los datos de reconteo fueron limpiados correctamente.");
             }
         };

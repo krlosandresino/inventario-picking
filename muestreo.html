@@ -6,8 +6,8 @@
     <title>👤 Operarios - Muestreo</title>
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/9.18.0/firebase-app.js";
-        // Añadido onDisconnect
-        import { getDatabase, ref, push, onValue, get, set, remove, onChildAdded, onChildRemoved, onDisconnect } from "https://www.gstatic.com/firebasejs/9.18.0/firebase-database.js";
+        // Añadido onChildChanged y onDisconnect
+        import { getDatabase, ref, push, onValue, get, set, remove, onChildAdded, onChildChanged, onChildRemoved, onDisconnect } from "https://www.gstatic.com/firebasejs/9.18.0/firebase-database.js";
 
         // --- CONEXIÓN ORIGINAL PARA DATOS DE MUESTREO ---
         const firebaseConfig = {
@@ -23,6 +23,7 @@
         const db = getDatabase(app);
         const dbRefRegistros = ref(db, 'registros');
         const dbRefMaestro = ref(db, 'maestro');
+        const dbRefEnConteo = ref(db, 'en_conteo');
 
         // Escuchador de estado para pantalla de bloqueo
         onValue(ref(db, 'estado_sistema/cargando'), (snapshot) => {
@@ -47,6 +48,7 @@
         const dbAuth = getDatabase(appAuth);
 
         let inventarioMaestro = [];
+        let mapMaestroPorCodigo = new Map();
         let usuarioActual = "";
         let codigosContadosGlobal = new Set();
         let mapRegistrosPorCodigo = new Map();
@@ -54,6 +56,16 @@
         let auditoriaGlobal = {};
         let audioCtxGlobal = null;
         let debounceRefrescoLista = null;
+
+        // --- BLOQUEO EN VIVO (🔒 EN CONTEO) ---
+        let bloqueosEnConteo = {};
+        let bloqueoActivoCod = null;
+        let bloqueoDisconnectRef = null;
+
+        // --- REGISTROS PARCIALES (ADELANTE / ATRÁS) ---
+        let registrosParciales = JSON.parse(localStorage.getItem('muestreo_parciales_op') || '{}');
+        let itemSeleccionadoMuestreo = null;
+        let enviandoMuestreo = false;
 
         // --- VARIABLES PARA RENDERIZADO PARCIAL (LAZY LOADING) ---
         let listaFiltradaOp = [];
@@ -158,6 +170,86 @@
             }
         }
 
+        // --- CONTROL DE BLOQUEO EN VIVO (ACTUALIZACIÓN O(1) SIN RE-RENDERIZAR LISTA) ---
+        function actualizarEstadoBloqueoCard(codLimpio) {
+            const card = document.getElementById('card_' + codLimpio);
+            if (!card) return;
+
+            const lock = bloqueosEnConteo[codLimpio];
+            const bloqueadoPorOtro = !!(lock && lock.usuario && lock.usuario !== usuarioActual);
+            const badgeLock = document.getElementById('lock_badge_' + codLimpio);
+            const iconAccion = document.getElementById('icon_accion_' + codLimpio);
+
+            if (bloqueadoPorOtro) {
+                card.classList.add('rc-bloqueado');
+                if (badgeLock) {
+                    badgeLock.innerText = `🔒 En conteo: ${lock.usuario}`;
+                    badgeLock.style.display = 'block';
+                }
+                if (iconAccion) iconAccion.innerText = '🔒';
+            } else {
+                card.classList.remove('rc-bloqueado');
+                if (badgeLock) {
+                    badgeLock.innerText = '';
+                    badgeLock.style.display = 'none';
+                }
+                if (iconAccion) {
+                    iconAccion.innerText = registrosParciales[codLimpio] !== undefined ? '2️⃣' : '➡️';
+                }
+            }
+        }
+
+        function adquirirBloqueo(codLimpio) {
+            if (!usuarioActual || !codLimpio) return;
+            if (bloqueoActivoCod && bloqueoActivoCod !== codLimpio) {
+                liberarBloqueoActual();
+            }
+            bloqueoActivoCod = codLimpio;
+            const refLock = ref(db, 'en_conteo/' + codLimpio);
+            bloqueoDisconnectRef = onDisconnect(refLock);
+            bloqueoDisconnectRef.remove().catch(() => {});
+            set(refLock, { usuario: usuarioActual, ts: Date.now() }).catch(() => {});
+        }
+
+        function liberarBloqueoActual(codForzado = null) {
+            const codObjetivo = codForzado || bloqueoActivoCod;
+            if (!codObjetivo) return;
+
+            if (bloqueoDisconnectRef && codObjetivo === bloqueoActivoCod) {
+                bloqueoDisconnectRef.cancel().catch(() => {});
+                bloqueoDisconnectRef = null;
+            }
+            if (codObjetivo === bloqueoActivoCod) {
+                bloqueoActivoCod = null;
+            }
+
+            const lockActual = bloqueosEnConteo[codObjetivo];
+            if (!lockActual || lockActual.usuario === usuarioActual) {
+                remove(ref(db, 'en_conteo/' + codObjetivo)).catch(() => {});
+            }
+        }
+
+        onChildAdded(dbRefEnConteo, (snap) => {
+            const cod = String(snap.key || '').trim();
+            if (!cod) return;
+            bloqueosEnConteo[cod] = snap.val();
+            actualizarEstadoBloqueoCard(cod);
+        });
+
+        onChildChanged(dbRefEnConteo, (snap) => {
+            const cod = String(snap.key || '').trim();
+            if (!cod) return;
+            bloqueosEnConteo[cod] = snap.val();
+            actualizarEstadoBloqueoCard(cod);
+        });
+
+        onChildRemoved(dbRefEnConteo, (snap) => {
+            const cod = String(snap.key || '').trim();
+            if (!cod) return;
+            delete bloqueosEnConteo[cod];
+            actualizarEstadoBloqueoCard(cod);
+        });
+
         window.onload = () => { 
             document.getElementById('userOp').focus(); 
             document.getElementById('listaMaestro').addEventListener('scroll', function() {
@@ -202,6 +294,7 @@
                         onDisconnect(refActivo).remove();
                         
                         iniciarMonitoreoBateria(usuarioActual);
+                        Object.keys(bloqueosEnConteo).forEach(actualizarEstadoBloqueoCard);
                     } else {
                         alert("Acceso denegado. PIN incorrecto o no tiene permisos para el módulo de Muestreo.");
                     }
@@ -218,6 +311,8 @@
 
         window.cerrarSesion = () => {
             if (confirm("¿Estás seguro de que deseas cerrar sesión?")) {
+                liberarBloqueoActual();
+
                 // ELIMINAR SESIÓN ACTIVA MANUALMENTE AL SALIR
                 if (usuarioActual) {
                     remove(ref(dbAuth, 'usuarios_activos/' + usuarioActual));
@@ -270,6 +365,13 @@
                 inventarioMaestro = Object.values(data).sort((a, b) => {
                     return (a.pos || '').toString().localeCompare((b.pos || '').toString());
                 });
+                mapMaestroPorCodigo = new Map();
+                for (let i = 0; i < inventarioMaestro.length; i++) {
+                    const it = inventarioMaestro[i];
+                    if (it && it.cod !== undefined) {
+                        mapMaestroPorCodigo.set(String(it.cod).trim(), it);
+                    }
+                }
                 
                 document.getElementById('sectionPicking').style.display = 'block';
                 if(navigator.onLine) document.getElementById('statusInv').innerText = "🛜📶 INVENTARIO EN LÍNEA";
@@ -277,6 +379,7 @@
                 window.aplicarFiltroYRenderizar();
             } else {
                 inventarioMaestro = [];
+                mapMaestroPorCodigo.clear();
                 document.getElementById('listaMaestro').innerHTML = "";
                 document.getElementById('sectionPicking').style.display = 'none';
             }
@@ -289,6 +392,18 @@
             const cod = String(reg.cod).trim();
             const currentCount = mapRegistrosPorCodigo.get(cod) || 0;
             mapRegistrosPorCodigo.set(cod, currentCount + 1);
+
+            // Limpiar parcial si ese código ya fue registrado en Firebase
+            if (registrosParciales[cod] !== undefined) {
+                delete registrosParciales[cod];
+                localStorage.setItem('muestreo_parciales_op', JSON.stringify(registrosParciales));
+            }
+            if (itemSeleccionadoMuestreo && String(itemSeleccionadoMuestreo.cod).trim() === cod && !enviandoMuestreo) {
+                window.cerrarModalMuestreoDoble();
+            }
+            if (bloqueoActivoCod === cod) {
+                liberarBloqueoActual(cod);
+            }
             
             if (currentCount === 0) {
                 codigosContadosGlobal.add(cod);
@@ -383,12 +498,15 @@
                 if (document.getElementById('card_' + codLimpio)) return;
 
                 const nombreOriginal = item.nom || '';
-                const nombreCorto = nombreOriginal.length > 25 ? nombreOriginal.substring(0, 25) + '...' : nombreOriginal;
-                const nomLimpio = nombreOriginal.replace(/['"]/g, ''); 
+                const nombreCorto = nombreOriginal.length > 30 ? nombreOriginal.substring(0, 30) + '...' : nombreOriginal;
                 const isAuditoria = auditoriaGlobal[codLimpio];
+                const tieneParcial = registrosParciales[codLimpio] !== undefined;
+                const lock = bloqueosEnConteo[codLimpio];
+                const bloqueadoPorOtro = !!(lock && lock.usuario && lock.usuario !== usuarioActual);
+                const iconoFinal = bloqueadoPorOtro ? '🔒' : (tieneParcial ? '2️⃣' : '➡️');
                 
                 html += `
-                <div class="result-card rc-wrapper ${isAuditoria ? 'rc-auditoria' : ''}" id="card_${codLimpio}" style="display: flex;">
+                <div class="result-card rc-wrapper ${isAuditoria ? 'rc-auditoria' : ''}${tieneParcial ? ' rc-parcial' : ''}${bloqueadoPorOtro ? ' rc-bloqueado' : ''}" id="card_${codLimpio}" onclick="abrirModalMuestreoDoble('${codLimpio}')" style="display: flex;">
                     <div class="rc-info-col">
                         <div class="rc-cod-row">
                             <span class="rc-cod">${codLimpio}</span>
@@ -396,13 +514,11 @@
                             <span class="badge-auditoria" style="display: ${isAuditoria ? 'inline-block' : 'none'}; background:var(--warning); color:#fff; padding:2px 5px; border-radius:4px; font-size:0.65rem; font-weight:bold; margin-left:4px; white-space: nowrap; flex-shrink: 0;">⚠️ RECONTEO</span>
                         </div>
                         <span class="nombre-movil" style="font-size:0.85rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${nombreCorto}</span>
+                        <span id="parcial_badge_${codLimpio}" class="badge-parcial-card" style="display: ${tieneParcial ? 'block' : 'none'};">${tieneParcial ? `📌 1er Reg: ${registrosParciales[codLimpio]} unds (Falta 2do)` : ''}</span>
+                        <span id="lock_badge_${codLimpio}" class="badge-bloqueo-card" style="display: ${bloqueadoPorOtro ? 'block' : 'none'};">${bloqueadoPorOtro ? `🔒 En conteo: ${lock.usuario}` : ''}</span>
                     </div>
                     <div class="rc-actions">
-                        <input type="text" id="cant_${codLimpio}" inputmode="numeric" placeholder="Cant." 
-                            class="rc-input"
-                            oninput="this.value = this.value.replace(/[^0-9]/g, '')"
-                            onkeydown="if(event.key === 'Enter') registrarItemMaestro('${codLimpio}', '${nomLimpio}', '${item.pos}', '${item.stock}', 'cant_${codLimpio}', this.nextElementSibling)">
-                        <button onclick="registrarItemMaestro('${codLimpio}', '${nomLimpio}', '${item.pos}', '${item.stock}', 'cant_${codLimpio}', this)" class="btn-main rc-btn">Registrar</button>
+                        <span id="icon_accion_${codLimpio}" class="rc-icon-accion">${iconoFinal}</span>
                     </div>
                 </div>`;
             });
@@ -411,37 +527,199 @@
             itemsCargadosOp += chunk.length;
         };
 
-        window.registrarItemMaestro = (cod, nom, pos, teorico, inputId, btnEl) => {
-            const inputEl = document.getElementById(inputId);
-            const cant = inputEl.value;
-            if (!cant) { emitirSonido('error'); return; } 
-            
-            if (inputEl.disabled) return; 
-            inputEl.disabled = true;
-            inputEl.style.opacity = '0.5';
-            if (btnEl) {
-                btnEl.disabled = true;
-                btnEl.style.opacity = '0.5';
-            }
-            
-            push(dbRefRegistros, {
-                cod: String(cod).trim(),
-                nom: nom,
-                pos: pos,
-                cant: cant, 
-                teorico: teorico, 
-                fecha: new Date().toLocaleString(),
-                usuario: usuarioActual 
-            });
-            
-            if (auditoriaGlobal[cod]) {
-                remove(ref(db, `auditoria/${cod}`));
-            }
-            
-            emitirSonido('ok'); 
-            inputEl.value = ""; 
+        // --- MODAL ADELANTE Y ATRÁS (1ER Y 2DO REGISTRO COMO EN RECONTEO) ---
+        window.actualizarSumaModalMuestreo = () => {
+            const v1 = document.getElementById('cantidadMuestreo1').value;
+            const v2 = document.getElementById('cantidadMuestreo2').value;
+            const resumen = document.getElementById('resumenSumaMuestreo');
 
-            mostrarToast(`✅ Guardado: ${cod}`);
+            const n1 = v1 !== "" ? parseFloat(v1) : 0;
+            const n2 = v2 !== "" ? parseFloat(v2) : 0;
+
+            if (v1 === "" && v2 === "") {
+                resumen.innerText = "";
+            } else if (v1 !== "" && v2 !== "") {
+                resumen.innerText = `Total a enviar: ${n1 + n2} unds (${n1} + ${n2})`;
+            } else {
+                resumen.innerText = `Total a enviar: ${n1 + n2} unds`;
+            }
+        };
+
+        window.abrirModalMuestreoDoble = (cod) => {
+            const codLimpio = String(cod).trim();
+            const item = mapMaestroPorCodigo.get(codLimpio);
+            if (!item) return;
+
+            const lockActual = bloqueosEnConteo[codLimpio];
+            if (lockActual && lockActual.usuario && lockActual.usuario !== usuarioActual) {
+                emitirSonido('error');
+                mostrarToast(`🔒 ${lockActual.usuario} está contando ${codLimpio}`);
+                return;
+            }
+
+            adquirirBloqueo(codLimpio);
+
+            enviandoMuestreo = false;
+            itemSeleccionadoMuestreo = item;
+
+            document.getElementById('modalMuestreoDoble').style.display = 'flex';
+            document.getElementById('muesUbicacion').innerText = item.pos || '---';
+            document.getElementById('muesCodigo').innerText = codLimpio;
+            document.getElementById('muesNombre').innerText = item.nom || '';
+
+            const input1 = document.getElementById('cantidadMuestreo1');
+            const input2 = document.getElementById('cantidadMuestreo2');
+            const btnEnviar = document.getElementById('btnEnviarMuestreoDoble');
+
+            input1.disabled = false;
+            input2.disabled = false;
+            if (btnEnviar) {
+                btnEnviar.disabled = false;
+                btnEnviar.style.opacity = "1";
+                btnEnviar.innerText = "✅ ENVIAR";
+            }
+
+            input2.value = "";
+
+            if (registrosParciales[codLimpio] !== undefined) {
+                input1.value = registrosParciales[codLimpio];
+                window.actualizarSumaModalMuestreo();
+                input2.focus();
+            } else {
+                input1.value = "";
+                window.actualizarSumaModalMuestreo();
+                input1.focus();
+            }
+        };
+
+        window.cerrarModalMuestreoDoble = () => {
+            liberarBloqueoActual();
+            enviandoMuestreo = false;
+            document.getElementById('modalMuestreoDoble').style.display = 'none';
+            itemSeleccionadoMuestreo = null;
+        };
+
+        // Actualización O(1) solo de la tarjeta modificada (sin reconstruir la lista ni perder el scroll)
+        function actualizarTarjetaParcialDOM(codLimpio, cant1) {
+            const card = document.getElementById('card_' + codLimpio);
+            if (!card) return;
+            card.classList.add('rc-parcial');
+
+            const badge = document.getElementById('parcial_badge_' + codLimpio);
+            if (badge) {
+                badge.innerText = `📌 1er Reg: ${cant1} unds (Falta 2do)`;
+                badge.style.display = 'block';
+            }
+
+            const iconAccion = document.getElementById('icon_accion_' + codLimpio);
+            if (iconAccion) {
+                iconAccion.innerText = '2️⃣';
+            }
+        }
+
+        window.guardarPrimerRegistroMuestreo = () => {
+            if (enviandoMuestreo) return;
+            const input1 = document.getElementById('cantidadMuestreo1');
+            const cantStr1 = input1.value;
+            const cant1 = parseFloat(cantStr1);
+
+            if (cantStr1 === "" || !itemSeleccionadoMuestreo) {
+                emitirSonido('error');
+                alert("Ingrese la cantidad del 1er Registro (Adelante).");
+                input1.focus();
+                return;
+            }
+            if (isNaN(cant1) || cant1 < 0) {
+                emitirSonido('error');
+                alert("Por favor, ingrese un número válido mayor o igual a cero.");
+                input1.value = "";
+                input1.focus();
+                return;
+            }
+
+            const codActual = String(itemSeleccionadoMuestreo.cod).trim();
+            registrosParciales[codActual] = cant1;
+            localStorage.setItem('muestreo_parciales_op', JSON.stringify(registrosParciales));
+
+            actualizarTarjetaParcialDOM(codActual, cant1);
+            emitirSonido('ok');
+            mostrarToast(`📌 1er Reg. de ${codActual} guardado (${cant1} unds)`);
+            window.cerrarModalMuestreoDoble();
+        };
+
+        window.guardarMuestreoDoble = () => {
+            if (enviandoMuestreo) return;
+            const inputElement1 = document.getElementById('cantidadMuestreo1');
+            const inputElement2 = document.getElementById('cantidadMuestreo2');
+            const btnEnviar = document.getElementById('btnEnviarMuestreoDoble');
+            const cantStr1 = inputElement1.value;
+            const cantStr2 = inputElement2.value;
+
+            if (cantStr1 === "" && cantStr2 === "") {
+                emitirSonido('error');
+                alert("Ingrese cantidad");
+                inputElement1.focus();
+                return;
+            }
+            if (!itemSeleccionadoMuestreo) return;
+
+            const cant1 = cantStr1 !== "" ? parseFloat(cantStr1) : 0;
+            const cant2 = cantStr2 !== "" ? parseFloat(cantStr2) : 0;
+
+            if (isNaN(cant1) || cant1 < 0 || isNaN(cant2) || cant2 < 0) {
+                emitirSonido('error');
+                alert("Por favor, ingrese un número válido mayor o igual a cero.");
+                return;
+            }
+
+            enviandoMuestreo = true;
+            inputElement1.disabled = true;
+            inputElement2.disabled = true;
+            if (btnEnviar) {
+                btnEnviar.disabled = true;
+                btnEnviar.style.opacity = "0.6";
+                btnEnviar.innerText = "⏳ ENVIANDO...";
+            }
+
+            const totalCant = cant1 + cant2;
+            const totalCantStr = String(totalCant);
+            const codActual = String(itemSeleccionadoMuestreo.cod).trim();
+            const nomActual = itemSeleccionadoMuestreo.nom || '';
+            const posActual = itemSeleccionadoMuestreo.pos || '';
+            const teoricoActual = itemSeleccionadoMuestreo.stock !== undefined ? itemSeleccionadoMuestreo.stock : 0;
+
+            push(dbRefRegistros, {
+                cod: codActual,
+                nom: nomActual,
+                pos: posActual,
+                cant: totalCantStr,
+                teorico: teoricoActual,
+                fecha: new Date().toLocaleString(),
+                usuario: usuarioActual
+            }).then(() => {
+                if (auditoriaGlobal[codActual]) {
+                    remove(ref(db, `auditoria/${codActual}`));
+                }
+                if (registrosParciales[codActual] !== undefined) {
+                    delete registrosParciales[codActual];
+                    localStorage.setItem('muestreo_parciales_op', JSON.stringify(registrosParciales));
+                }
+                liberarBloqueoActual(codActual);
+                emitirSonido('ok');
+                mostrarToast(`✅ Guardado: ${codActual} (${totalCantStr} unds)`);
+                window.cerrarModalMuestreoDoble();
+            }).catch(() => {
+                enviandoMuestreo = false;
+                inputElement1.disabled = false;
+                inputElement2.disabled = false;
+                if (btnEnviar) {
+                    btnEnviar.disabled = false;
+                    btnEnviar.style.opacity = "1";
+                    btnEnviar.innerText = "✅ ENVIAR";
+                }
+                emitirSonido('error');
+                alert("Error al guardar en Firebase. Revisa tu conexión.");
+            });
         };
 
         let debounceTimerBusqueda;
@@ -455,7 +733,7 @@
     <style>
         :root { --primary: #1a73e8; --danger: #d93025; --success: #34a853; --warning: #f9ab00; --bg: #f8f9fa; }
         body { font-family: 'Segoe UI', sans-serif; background: var(--bg); margin: 0; padding: 10px; display: flex; flex-direction: column; align-items: center; user-select: none; transition: background 0.3s, color 0.3s; }
-        .container { width: 100%; max-width: 450px; background: white; padding: 15px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin-bottom: 12px; transition: background 0.3s; }
+        .container { width: 100%; max-width: 450px; background: white; padding: 15px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin-bottom: 12px; transition: background 0.3s; box-sizing: border-box; }
         input { width: 100%; padding: 12px; margin: 5px 0; border: 1px solid #ddd; border-radius: 6px; box-sizing: border-box; font-size: 1rem; }
         .result-card { background: #f1f8ff; border-radius: 8px; transition: background 0.3s; border: 1px solid #e1ecf4; }
         .btn-main { background: var(--primary); color: white; border: none; font-weight: bold; cursor: pointer; }
@@ -477,7 +755,7 @@
         .btn-dark-mode { cursor: pointer; font-size: 0.65rem; font-weight: bold; background: #eee; padding: 4px 10px; border-radius: 12px; user-select: none; color: #333; transition: all 0.3s; text-align: center; }
         
         body.dark-mode { --bg: #121212; color: #e0e0e0; }
-        body.dark-mode .container, body.dark-mode .login-card-op { background: #1e1e1e; color: #e0e0e0; border: 1px solid #333; box-shadow: none; }
+        body.dark-mode .container, body.dark-mode .login-card-op, body.dark-mode .modal-content { background: #1e1e1e; color: #e0e0e0; border: 1px solid #333; box-shadow: none; }
         body.dark-mode input { background: #2d2d2d; border-color: #444; color: white; }
         body.dark-mode .result-card { background: #2d2d2d; border-color: #333; }
         body.dark-mode .section-title { color: #bbb; border-bottom: 1px solid #333; }
@@ -486,14 +764,29 @@
         body.dark-mode .btn-dark-mode { background: #333; color: #ccc; border: 1px solid #555; }
         body.dark-mode .progress-container { background: #333; }
 
-        .rc-wrapper { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; margin-bottom: 6px; transition: background-color 0.3s, border 0.3s; }
+        .rc-wrapper { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px; margin-bottom: 6px; cursor: pointer; transition: background-color 0.3s, border 0.3s, transform 0.1s; }
+        .rc-wrapper:active { transform: scale(0.98); }
         .rc-info-col { display: flex; flex-direction: column; flex: 1; min-width: 0; overflow: hidden; }
         .rc-cod-row { display: flex; align-items: center; gap: 8px; margin-bottom: 2px; flex-wrap: wrap; }
         .rc-cod { font-size:1rem; font-weight:bold; }
         .rc-pos { font-size:1.1rem; font-weight:900; color: var(--danger); }
-        .rc-actions { display: flex; align-items: center; gap: 6px; }
-        .rc-input { margin:0; padding: 10px 5px; width: 65px; font-size: 1rem; text-align: center; font-weight:bold; transition: opacity 0.3s; }
-        .rc-btn { padding: 10px 15px; width: auto; font-size: 0.9rem; border-radius: 6px; transition: opacity 0.3s; }
+        .rc-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+        .rc-icon-accion { font-size: 1.25rem; color: var(--primary); line-height: 1; }
+
+        /* --- ESTILOS ADELANTE / ATRÁS (PARCIALES) --- */
+        .rc-parcial { border-left: 4px solid #f9ab00 !important; }
+        .badge-parcial-card { font-size: 0.75rem; color: #d97706; font-weight: bold; margin-top: 3px; }
+
+        /* --- ESTILOS BLOQUEO EN VIVO (🔒 EN CONTEO) --- */
+        .rc-bloqueado { background: #fff1f2 !important; border: 1px solid #fecdd3 !important; border-left: 4px solid var(--danger) !important; opacity: 0.85; }
+        body.dark-mode .rc-bloqueado { background: #3b1c20 !important; border-color: #7f1d1d !important; border-left: 4px solid var(--danger) !important; }
+        .badge-bloqueo-card { font-size: 0.75rem; color: var(--danger); font-weight: bold; margin-top: 3px; }
+        body.dark-mode .badge-bloqueo-card { color: #fca5a5; }
+
+        .modal { position: fixed; top:0; left:0; width:100%; height:100%; background: rgba(0,0,0,0.7); display:none; justify-content:center; align-items:center; z-index:100; }
+        .modal-content { background: white; padding: 25px; border-radius: 12px; width: 90%; max-width: 350px; text-align: center; box-sizing: border-box; }
+        .modal-ubicacion { font-size: 3rem; font-weight: 900; color: var(--danger); margin: 10px 0; }
+        .btn-modal-full { border-radius: 6px; width: 100%; padding: 14px; font-size: 0.95rem; }
 
         /* --- CLASE DE AUDITORÍA --- */
         .rc-auditoria { border: 2px solid var(--warning) !important; background-color: #fffdf5 !important; }
@@ -545,6 +838,8 @@
             transition: bottom 0.4s cubic-bezier(0.68, -0.55, 0.265, 1.55), opacity 0.3s ease;
             pointer-events: none;
             opacity: 0;
+            max-width: 90vw;
+            text-align: center;
         }
         #toastNotification.show {
             bottom: 30px; 
@@ -580,7 +875,7 @@
     <center><small id="textoAvance" style="font-size: 0.65rem;">Cargando...</small></center>
     
     <div id="sectionPicking" style="display:none; margin-top: 15px;">
-        <div class="section-title">📋 CODIGOS A REVISAR (UN SOLO REGISTRO)</div>
+        <div class="section-title">📋 CÓDIGOS A REVISAR</div>
         
         <center style="margin: 8px 0;">
             <button onclick="cerrarSesion()" style="background: var(--danger); color: white; border: none; padding: 6px 16px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 0.85rem; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">🚪 Cerrar Sesión</button>
@@ -595,11 +890,34 @@
     </div>
 </div>
 
+<!-- MODAL ADELANTE Y ATRÁS (1ER Y 2DO REGISTRO) -->
+<div class="modal" id="modalMuestreoDoble">
+    <div class="modal-content">
+        <div style="font-size: 0.85rem; color: #666; font-weight: bold;">UBICACIÓN</div>
+        <div class="modal-ubicacion" id="muesUbicacion"></div>
+        <div id="muesCodigo" style="font-size: 1.2rem; font-weight: bold; color: var(--primary);"></div>
+        <div id="muesNombre" class="nombre-movil" style="font-size: 0.8rem; color: #666; margin-top: 4px;"></div>
+
+        <input type="number" id="cantidadMuestreo1" inputmode="numeric" placeholder="1er Registro (Adelante)" oninput="actualizarSumaModalMuestreo()" style="text-align: center; font-size: 1.05rem; padding: 12px; margin-top: 12px;">
+        <input type="number" id="cantidadMuestreo2" inputmode="numeric" placeholder="2do Registro (Opcional / Atrás)" oninput="actualizarSumaModalMuestreo()" style="text-align: center; font-size: 1.05rem; padding: 12px; margin-top: 6px;">
+        <div id="resumenSumaMuestreo" style="font-size: 0.85rem; font-weight: bold; color: var(--success); margin-top: 6px; min-height: 18px;"></div>
+
+        <button class="btn-main btn-modal-full" style="background:#f9ab00; color:#000; padding: 11px; margin-top: 8px; font-size: 0.85rem;" onclick="guardarPrimerRegistroMuestreo()">📌 GUARDAR 1ER REG. (SEGUIR EN LISTA)</button>
+
+        <div style="display:flex; gap:10px; margin-top:8px;">
+            <button id="btnEnviarMuestreoDoble" class="btn-main btn-modal-full" style="margin-top:0;" onclick="guardarMuestreoDoble()">✅ ENVIAR</button>
+            <button class="btn-main btn-modal-full" style="background:#666; margin-top:0;" onclick="cerrarModalMuestreoDoble()">CANCELAR</button>
+        </div>
+    </div>
+</div>
+
 <div id="toastNotification"></div>
 
 <script>
     document.getElementById('userOp').addEventListener('keydown', (e) => { if(e.key === 'Enter') document.getElementById('pinOp').focus(); });
     document.getElementById('pinOp').addEventListener('keydown', (e) => { if(e.key === 'Enter') iniciarSesionOp(); });
+    document.getElementById('cantidadMuestreo1').addEventListener('keydown', (e) => { if(e.key === 'Enter') { e.preventDefault(); document.getElementById('cantidadMuestreo2').focus(); } });
+    document.getElementById('cantidadMuestreo2').addEventListener('keydown', (e) => { if(e.key === 'Enter') { e.preventDefault(); guardarMuestreoDoble(); } });
     document.addEventListener('contextmenu', event => event.preventDefault());
     document.addEventListener('keydown', function(e) {
         if (e.keyCode === 123 || (e.ctrlKey && e.keyCode === 85) || (e.ctrlKey && e.shiftKey && e.keyCode === 73) || (e.ctrlKey && e.shiftKey && e.keyCode === 74) || (e.ctrlKey && e.keyCode === 83)) {

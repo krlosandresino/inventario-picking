@@ -6,8 +6,8 @@
     <title>🔍 Operarios - Reconteo</title>
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/9.18.0/firebase-app.js";
-        // Añadido set, remove, onDisconnect
-        import { getDatabase, ref, push, onValue, get, set, remove, onDisconnect } from "https://www.gstatic.com/firebasejs/9.18.0/firebase-database.js";
+        // Añadido set, remove, onDisconnect y eventos incrementales para bloqueo en vivo
+        import { getDatabase, ref, push, onValue, get, set, remove, onChildAdded, onChildChanged, onChildRemoved, onDisconnect } from "https://www.gstatic.com/firebasejs/9.18.0/firebase-database.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyBxLmlqxw7vNHGiI4mjljUGgZQ5a2VPXuA",
@@ -25,6 +25,7 @@
         const dbRefMaestro = ref(db, 'maestro');
         const dbRefRegistros1 = ref(db, 'registros'); 
         const dbRefReconteo = ref(db, 'registros_reconteo'); 
+        const dbRefEnConteo = ref(db, 'en_conteo_reconteo');
         const dbRefConfigPendientes = ref(db, 'configuracion/enviarPendientes');
 
         // Escuchador de estado para pantalla de bloqueo al recibir nuevo inventario
@@ -45,6 +46,11 @@
         let registrosParciales = JSON.parse(localStorage.getItem('reconteo_parciales_op') || '{}');
         let enviandoReconteo = false;
         let audioCtxGlobal = null;
+
+        // --- BLOQUEO EN VIVO (🔒 EN CONTEO) ---
+        let bloqueosEnConteo = {};
+        let bloqueoActivoCod = null;
+        let bloqueoDisconnectRef = null;
 
         window.emitirSonido = (tipo) => {
             if (navigator.vibrate) {
@@ -110,6 +116,86 @@
             if (wakeLock !== null && document.visibilityState === 'visible') { solicitarWakeLock(); }
         });
 
+        // --- CONTROL DE BLOQUEO EN VIVO (ACTUALIZACIÓN O(1) SIN RE-RENDERIZAR LISTA) ---
+        function actualizarEstadoBloqueoCard(codLimpio) {
+            const card = document.getElementById('card_rec_' + codLimpio);
+            if (!card) return;
+
+            const lock = bloqueosEnConteo[codLimpio];
+            const bloqueadoPorOtro = !!(lock && lock.usuario && lock.usuario !== usuarioActual);
+            const badgeLock = document.getElementById('lock_rec_' + codLimpio);
+            const iconAccion = document.getElementById('icon_rec_' + codLimpio);
+
+            if (bloqueadoPorOtro) {
+                card.classList.add('card-bloqueada');
+                if (badgeLock) {
+                    badgeLock.innerText = `🔒 En conteo: ${lock.usuario}`;
+                    badgeLock.style.display = 'block';
+                }
+                if (iconAccion) iconAccion.innerText = '🔒';
+            } else {
+                card.classList.remove('card-bloqueada');
+                if (badgeLock) {
+                    badgeLock.innerText = '';
+                    badgeLock.style.display = 'none';
+                }
+                if (iconAccion) {
+                    iconAccion.innerText = registrosParciales[codLimpio] !== undefined ? '2️⃣' : '➡️';
+                }
+            }
+        }
+
+        function adquirirBloqueo(codLimpio) {
+            if (!usuarioActual || !codLimpio) return;
+            if (bloqueoActivoCod && bloqueoActivoCod !== codLimpio) {
+                liberarBloqueoActual();
+            }
+            bloqueoActivoCod = codLimpio;
+            const refLock = ref(db, 'en_conteo_reconteo/' + codLimpio);
+            bloqueoDisconnectRef = onDisconnect(refLock);
+            bloqueoDisconnectRef.remove().catch(() => {});
+            set(refLock, { usuario: usuarioActual, ts: Date.now() }).catch(() => {});
+        }
+
+        function liberarBloqueoActual(codForzado = null) {
+            const codObjetivo = codForzado || bloqueoActivoCod;
+            if (!codObjetivo) return;
+
+            if (bloqueoDisconnectRef && codObjetivo === bloqueoActivoCod) {
+                bloqueoDisconnectRef.cancel().catch(() => {});
+                bloqueoDisconnectRef = null;
+            }
+            if (codObjetivo === bloqueoActivoCod) {
+                bloqueoActivoCod = null;
+            }
+
+            const lockActual = bloqueosEnConteo[codObjetivo];
+            if (!lockActual || lockActual.usuario === usuarioActual) {
+                remove(ref(db, 'en_conteo_reconteo/' + codObjetivo)).catch(() => {});
+            }
+        }
+
+        onChildAdded(dbRefEnConteo, (snap) => {
+            const cod = String(snap.key || '').trim();
+            if (!cod) return;
+            bloqueosEnConteo[cod] = snap.val();
+            actualizarEstadoBloqueoCard(cod);
+        });
+
+        onChildChanged(dbRefEnConteo, (snap) => {
+            const cod = String(snap.key || '').trim();
+            if (!cod) return;
+            bloqueosEnConteo[cod] = snap.val();
+            actualizarEstadoBloqueoCard(cod);
+        });
+
+        onChildRemoved(dbRefEnConteo, (snap) => {
+            const cod = String(snap.key || '').trim();
+            if (!cod) return;
+            delete bloqueosEnConteo[cod];
+            actualizarEstadoBloqueoCard(cod);
+        });
+
         window.onload = () => { document.getElementById('userOp').focus(); };
 
         window.iniciarSesionOp = () => {
@@ -145,6 +231,9 @@
                         const refActivo = ref(db, 'usuarios_activos/' + usuarioActual);
                         set(refActivo, true);
                         onDisconnect(refActivo).remove();
+
+                        // Refrescar estado visual de bloqueos ya cargados
+                        Object.keys(bloqueosEnConteo).forEach(actualizarEstadoBloqueoCard);
                         
                     } else {
                         alert("Acceso denegado. PIN incorrecto o no tiene permisos para el módulo de Reconteo.");
@@ -162,6 +251,8 @@
 
         window.cerrarSesion = () => {
             if (confirm("¿Estás seguro de que deseas cerrar sesión?")) {
+                liberarBloqueoActual();
+
                 // ELIMINAR SESIÓN ACTIVA MANUALMENTE AL SALIR
                 if (usuarioActual) {
                     remove(ref(db, 'usuarios_activos/' + usuarioActual));
@@ -212,9 +303,16 @@
             reconteoAgrupado = {};
             for (let k in data) {
                 let cod = data[k].cod;
+                let codLimpio = String(cod || '').trim();
                 reconteoAgrupado[cod] = true; 
                 if (registrosParciales[cod] !== undefined) {
                     delete registrosParciales[cod];
+                }
+                if (bloqueoActivoCod && bloqueoActivoCod === codLimpio) {
+                    liberarBloqueoActual(codLimpio);
+                }
+                if (itemSeleccionado && String(itemSeleccionado.cod).trim() === codLimpio && !enviandoReconteo) {
+                    cerrarModalReconteo();
                 }
             }
             localStorage.setItem('reconteo_parciales_op', JSON.stringify(registrosParciales));
@@ -262,10 +360,14 @@
                 
                 listaDescuadrados.forEach((item) => {
                     const objStr = encodeURIComponent(JSON.stringify(item));
+                    const codLimpio = String(item.cod).trim();
                     const tieneParcial = registrosParciales[item.cod] !== undefined;
+                    const lock = bloqueosEnConteo[codLimpio];
+                    const bloqueadoPorOtro = !!(lock && lock.usuario && lock.usuario !== usuarioActual);
                     
                     const card = document.createElement('div');
-                    card.className = 'card-reconteo';
+                    card.id = 'card_rec_' + codLimpio;
+                    card.className = 'card-reconteo' + (bloqueadoPorOtro ? ' card-bloqueada' : '');
                     if (tieneParcial) {
                         card.style.borderLeft = '4px solid #f9ab00';
                     }
@@ -299,10 +401,18 @@
                         spanParcial.innerText = `📌 1er Reg: ${registrosParciales[item.cod]} unds (Falta 2do)`;
                         divDetalle.appendChild(spanParcial);
                     }
+
+                    const spanLock = document.createElement('span');
+                    spanLock.id = 'lock_rec_' + codLimpio;
+                    spanLock.className = 'badge-bloqueo-rec';
+                    spanLock.style.display = bloqueadoPorOtro ? 'block' : 'none';
+                    spanLock.innerText = bloqueadoPorOtro ? `🔒 En conteo: ${lock.usuario}` : '';
+                    divDetalle.appendChild(spanLock);
                     
                     const divIcon = document.createElement('div');
+                    divIcon.id = 'icon_rec_' + codLimpio;
                     divIcon.className = 'icon-accion';
-                    divIcon.innerText = tieneParcial ? '2️⃣' : '➡️';
+                    divIcon.innerText = bloqueadoPorOtro ? '🔒' : (tieneParcial ? '2️⃣' : '➡️');
                     
                     card.appendChild(divUbic);
                     card.appendChild(divDetalle);
@@ -334,8 +444,20 @@
         };
 
         window.abrirReconteo = (objStr) => {
+            const candidato = JSON.parse(decodeURIComponent(objStr));
+            const codLimpio = String(candidato.cod).trim();
+            const lockActual = bloqueosEnConteo[codLimpio];
+
+            if (lockActual && lockActual.usuario && lockActual.usuario !== usuarioActual) {
+                emitirSonido('error');
+                mostrarToast(`🔒 ${lockActual.usuario} está recontando ${codLimpio}`);
+                return;
+            }
+
+            adquirirBloqueo(codLimpio);
+
             enviandoReconteo = false;
-            itemSeleccionado = JSON.parse(decodeURIComponent(objStr));
+            itemSeleccionado = candidato;
             document.getElementById('modalReconteo').style.display = 'flex';
             document.getElementById('recUbicacion').innerText = itemSeleccionado.pos;
             document.getElementById('recCodigo').innerText = itemSeleccionado.cod;
@@ -361,6 +483,7 @@
         };
 
         window.cerrarModalReconteo = () => {
+            liberarBloqueoActual();
             enviandoReconteo = false;
             document.getElementById('modalReconteo').style.display = 'none';
             itemSeleccionado = null;
@@ -428,6 +551,7 @@
             const totalCant = cant1 + cant2;
             const totalCantStr = String(totalCant);
             const codActual = itemSeleccionado.cod;
+            const codLimpio = String(codActual).trim();
             
             push(dbRefReconteo, {
                 cod: itemSeleccionado.cod,
@@ -441,6 +565,7 @@
                     delete registrosParciales[codActual];
                     localStorage.setItem('reconteo_parciales_op', JSON.stringify(registrosParciales));
                 }
+                liberarBloqueoActual(codLimpio);
                 emitirSonido('ok');
                 mostrarToast(`✅ ${codActual} guardado (${totalCantStr} unds)`);
                 cerrarModalReconteo();
@@ -478,10 +603,16 @@
         .btn-main { background: var(--primary); color: white; border: none; padding: 15px; border-radius: 6px; width: 100%; font-weight: bold; cursor: pointer; margin-top:10px; }
         .section-title { font-size: 0.9rem; font-weight: bold; color: #555; border-bottom: 1px solid #eee; padding-bottom: 5px; margin-top: 5px; display:flex; justify-content:space-between;}
         
-        .card-reconteo { background: #f1f8ff; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; display: flex; align-items: center; gap: 10px; cursor: pointer; border: 1px solid #e2e8f0; }
+        .card-reconteo { background: #f1f8ff; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; display: flex; align-items: center; gap: 10px; cursor: pointer; border: 1px solid #e2e8f0; transition: background-color 0.25s, border-color 0.25s, opacity 0.25s; }
         .ubicacion-protagonista { background: var(--danger); color: white; font-size: 1.2rem; font-weight: 900; padding: 6px 10px; border-radius: 6px; min-width: 60px; text-align: center; }
         .detalle-reconteo { flex: 1; display: flex; flex-direction: column; }
         .icon-accion { font-size: 1.2rem; color: var(--primary); }
+
+        /* --- ESTILOS BLOQUEO EN VIVO (🔒 EN CONTEO) --- */
+        .card-bloqueada { background: #fff1f2 !important; border-color: #fecdd3 !important; border-left: 4px solid var(--danger) !important; opacity: 0.85; }
+        body.dark-mode .card-bloqueada { background: #3b1c20 !important; border-color: #7f1d1d !important; border-left: 4px solid var(--danger) !important; }
+        .badge-bloqueo-rec { font-size: 0.75rem; color: var(--danger); font-weight: bold; margin-top: 3px; }
+        body.dark-mode .badge-bloqueo-rec { color: #fca5a5; }
 
         #loginOverlayOp { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 1000; }
         .login-card-op { background: white; padding: 30px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); width: 90%; max-width: 300px; text-align: center; }
