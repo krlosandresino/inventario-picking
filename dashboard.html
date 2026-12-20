@@ -29,17 +29,62 @@
         const dbRefRegistros = ref(db, 'registros');
         const dbRefReconteo = ref(db, 'registros_reconteo');
 
-        // Variables de datos crudos (Ahora almacenan datos incrementalmente)
-        let rawDataMaestro = {};
-        let rawDataRegistros = {};
-        let rawDataReconteo = {};
+        // Referencias DOM cacheadas (evita búsquedas repetitivas por segundo)
+        const dom = {
+            reloj: document.getElementById('reloj'),
+            relojIdle: document.getElementById('reloj-idle'),
+            kpiTotal: document.getElementById('kpi-total'),
+            kpiProcesados: document.getElementById('kpi-procesados'),
+            kpiPendientes: document.getElementById('kpi-pendientes'),
+            progresoTexto: document.getElementById('progreso-texto'),
+            barraProgreso: document.getElementById('barra-progreso'),
+            kpiEri: document.getElementById('kpi-eri'),
+            zonasVivo: document.getElementById('zonas-vivo'),
+            listaOperadores: document.getElementById('lista-operadores'),
+            feedVivo: document.getElementById('feed-vivo'),
+            reconteoVivo: document.getElementById('reconteo-vivo'),
+            tickerContent: document.getElementById('ticker-content')
+        };
 
-        // Caché del Maestro y Zonas para no reconstruirlo en cada escaneo
-        let cachedDataMaestro = {};
+        // Variables de datos crudos (Almacenan datos incrementalmente)
+        const rawDataMaestro = {};
+        const rawDataRegistros = {};
+        const rawDataReconteo = {};
+
+        // Caché del Maestro y Zonas en Map para no reconstruirlo en cada escaneo
+        const cachedDataMaestro = new Map();
         let cachedZonasTotales = {};
         let maestroDirty = true;
-        
         let totalMaestro = 0;
+
+        // Caché de renderizado diferencial (solo escribe al DOM lo que cambió)
+        const ultimoEstado = {
+            total: null,
+            procesados: null,
+            pendientes: null,
+            progreso: null,
+            eri: null,
+            eriColor: null,
+            zonasHtml: null,
+            opsHtml: null,
+            feedHtml: null,
+            reconteoHtml: null
+        };
+
+        // Control fluido de marquesina (sin reflow forzado ni reinicios abruptos)
+        let tickerInicializado = false;
+        let tickerTextoActual = '';
+        let tickerTextoPendiente = null;
+
+        if (dom.tickerContent) {
+            dom.tickerContent.addEventListener('animationiteration', () => {
+                if (tickerTextoPendiente !== null && tickerTextoPendiente !== tickerTextoActual) {
+                    tickerTextoActual = tickerTextoPendiente;
+                    dom.tickerContent.innerHTML = tickerTextoActual;
+                    tickerTextoPendiente = null;
+                }
+            });
+        }
 
         // WakeLock para evitar que la TV o monitor apague la pantalla
         let wakeLock = null;
@@ -49,16 +94,25 @@
             }
         };
         solicitarWakeLock();
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') solicitarWakeLock();
-        });
         
         // --- SISTEMA DE OPTIMIZACIÓN (DEBOUNCE Y MODO SUSPENSIÓN) ---
         let needsRender = false; 
         let lastActivityTime = Date.now();
         const IDLE_LIMIT = 5 * 60 * 1000; // 5 minutos en milisegundos
         let isIdle = false;
-        let scrollResumers = [];
+
+        function actualizarRelojVisible() {
+            const timeString = new Date().toLocaleTimeString('es-EC', { hour12: true });
+            if (isIdle) {
+                if (dom.relojIdle && dom.relojIdle.innerText !== timeString) {
+                    dom.relojIdle.innerText = timeString;
+                }
+            } else {
+                if (dom.reloj && dom.reloj.innerText !== timeString) {
+                    dom.reloj.innerText = timeString;
+                }
+            }
+        }
 
         function registrarActividad() {
             lastActivityTime = Date.now();
@@ -66,24 +120,42 @@
             if (isIdle) {
                 isIdle = false;
                 document.body.classList.remove('idle-active');
-                scrollResumers.forEach(resumeFn => resumeFn());
+                actualizarRelojVisible();
+                iniciarLoopScrollUnificado();
             }
         }
 
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                solicitarWakeLock();
+                actualizarRelojVisible();
+                if (!isIdle) {
+                    if (needsRender) {
+                        renderizarDashboard();
+                        needsRender = false;
+                    }
+                    iniciarLoopScrollUnificado();
+                }
+            } else {
+                detenerLoopScrollUnificado();
+            }
+        });
+
         // Bucle de Control (Renderizado y Reloj)
+        actualizarRelojVisible();
         setInterval(() => {
+            if (document.hidden) return;
             const now = Date.now();
             
-            // 1. Actualizar Relojes
-            const timeString = new Date().toLocaleTimeString('es-EC', { hour12: true });
-            document.getElementById('reloj').innerText = timeString;
-            document.getElementById('reloj-idle').innerText = timeString;
-
-            // 2. Control del Modo Suspensión
+            // 1. Control del Modo Suspensión
             if (!isIdle && (now - lastActivityTime > IDLE_LIMIT)) {
                 isIdle = true;
                 document.body.classList.add('idle-active');
+                detenerLoopScrollUnificado();
             }
+
+            // 2. Actualizar únicamente el reloj visible
+            actualizarRelojVisible();
 
             // 3. Acelerador de Renderizado (Debounce) - Solo dibuja 1 vez por segundo si hubo cambios
             if (needsRender && !isIdle) {
@@ -135,35 +207,53 @@
             registrarActividad();
         });
 
+        // Toma solo los últimos N registros válidos sin clonar ni voltear toda la base (O(1))
+        function obtenerUltimosRegistros(obj, limite) {
+            const keys = Object.keys(obj);
+            const resultado = [];
+            for (let i = keys.length - 1; i >= 0 && resultado.length < limite; i--) {
+                const item = obj[keys[i]];
+                if (item && item.cod !== undefined) {
+                    resultado.push(item);
+                }
+            }
+            return resultado;
+        }
+
         // Función Principal Unificada de Renderizado
         function renderizarDashboard() {
             // Reconstruir Maestro y base de Zonas únicamente si hubo cambios en el nodo maestro
             if (maestroDirty) {
-                cachedDataMaestro = {};
+                cachedDataMaestro.clear();
                 cachedZonasTotales = {};
-                Object.values(rawDataMaestro).forEach(i => {
+                for (let k in rawDataMaestro) {
+                    const i = rawDataMaestro[k];
                     if (i && i.cod !== undefined) {
                         const codLimpio = String(i.cod).trim();
-                        cachedDataMaestro[codLimpio] = i;
-                        let pos = i.pos || '';
-                        let zona = pos.trim().charAt(0).toUpperCase(); 
+                        const pos = i.pos || '';
+                        let zona = pos.trim().charAt(0).toUpperCase();
                         if (!zona.match(/[A-Z0-9]/)) zona = 'OTRO';
+
+                        cachedDataMaestro.set(codLimpio, {
+                            teorico: parseFloat(i.stock || 0),
+                            zona: zona
+                        });
                         cachedZonasTotales[zona] = (cachedZonasTotales[zona] || 0) + 1;
                     }
-                });
-                totalMaestro = Object.keys(cachedDataMaestro).length;
-                document.getElementById('kpi-total').innerText = totalMaestro;
+                }
+                totalMaestro = cachedDataMaestro.size;
+                if (ultimoEstado.total !== totalMaestro) {
+                    ultimoEstado.total = totalMaestro;
+                    dom.kpiTotal.innerText = totalMaestro;
+                }
                 maestroDirty = false;
             }
 
-            let dataMaestro = cachedDataMaestro;
-
-            // Variables de cálculo
-            let agrupados = {};
-            let agrupadosReconteo = {};
-            let statsOperadores = {};
-            let ultimosRegistros = [];
-            let statsZonas = {};
+            // Variables de cálculo con Map O(1)
+            const agrupados = new Map();
+            const agrupadosReconteo = new Map();
+            const statsOperadores = new Map();
+            const statsZonas = {};
 
             // Inicializar Zonas desde la caché
             for (let zona in cachedZonasTotales) {
@@ -172,68 +262,69 @@
 
             // Procesar 1er Conteo
             for (let key in rawDataRegistros) {
-                let reg = rawDataRegistros[key];
+                const reg = rawDataRegistros[key];
                 if (!reg || reg.cod === undefined) continue;
-                let codLimpio = String(reg.cod).trim();
-                ultimosRegistros.push(reg);
+                const codLimpio = String(reg.cod).trim();
 
-                if (!agrupados[codLimpio]) {
-                    agrupados[codLimpio] = { cant: 0, usuarios: new Set() };
+                let entry = agrupados.get(codLimpio);
+                if (!entry) {
+                    entry = { cant: 0, usuarios: new Set() };
+                    agrupados.set(codLimpio, entry);
                 }
-                agrupados[codLimpio].cant += parseFloat(reg.cant || 0);
-                if (reg.usuario) agrupados[codLimpio].usuarios.add(reg.usuario);
+                entry.cant += parseFloat(reg.cant || 0);
+                if (reg.usuario) entry.usuarios.add(reg.usuario);
             }
 
             // Procesar 2do Conteo (Reconteo) para cálculo unificado final y productividad
             for (let key in rawDataReconteo) {
-                let reg = rawDataReconteo[key];
+                const reg = rawDataReconteo[key];
                 if (!reg || reg.cod === undefined) continue;
-                let codLimpio = String(reg.cod).trim();
-                if (!agrupadosReconteo[codLimpio]) {
-                    agrupadosReconteo[codLimpio] = { cant: 0, usuarios: new Set() };
+                const codLimpio = String(reg.cod).trim();
+
+                let entry = agrupadosReconteo.get(codLimpio);
+                if (!entry) {
+                    entry = { cant: 0, usuarios: new Set() };
+                    agrupadosReconteo.set(codLimpio, entry);
                 }
-                agrupadosReconteo[codLimpio].cant += parseFloat(reg.cant || 0);
-                if (reg.usuario) agrupadosReconteo[codLimpio].usuarios.add(reg.usuario);
+                entry.cant += parseFloat(reg.cant || 0);
+                if (reg.usuario) entry.usuarios.add(reg.usuario);
             }
 
             let skusProcesados = 0;
             let cuadrados = 0;
             let pendientesReconteo = 0;
 
-            for (let cod in agrupados) {
-                agrupados[cod].usuarios.forEach(user => {
-                    if (!statsOperadores[user]) statsOperadores[user] = 0;
-                    statsOperadores[user]++;
+            agrupados.forEach((entry) => {
+                entry.usuarios.forEach(user => {
+                    statsOperadores.set(user, (statsOperadores.get(user) || 0) + 1);
                 });
-            }
+            });
 
             // Sumar SKUs procesados en Reconteo al ranking de Top Operadores
-            for (let cod in agrupadosReconteo) {
-                agrupadosReconteo[cod].usuarios.forEach(user => {
-                    if (!statsOperadores[user]) statsOperadores[user] = 0;
-                    statsOperadores[user]++;
+            agrupadosReconteo.forEach((entry) => {
+                entry.usuarios.forEach(user => {
+                    statsOperadores.set(user, (statsOperadores.get(user) || 0) + 1);
                 });
-            }
+            });
 
             // Unificar 1er Conteo y Reconteo sobre todo el Maestro (Cálculo final igual a Admin Reconteo)
-            for (let cod in dataMaestro) {
-                let maestroItem = dataMaestro[cod];
-                let teorico = parseFloat(maestroItem.stock || 0);
+            cachedDataMaestro.forEach((maestroItem, cod) => {
+                const teorico = maestroItem.teorico;
                 
-                let fueContado1 = agrupados[cod] !== undefined;
-                let fisico1 = fueContado1 ? agrupados[cod].cant : 0;
+                const item1 = agrupados.get(cod);
+                const fueContado1 = item1 !== undefined;
+                const fisico1 = fueContado1 ? item1.cant : 0;
                 
-                let fueContado2 = agrupadosReconteo[cod] !== undefined;
-                let fisico2 = fueContado2 ? agrupadosReconteo[cod].cant : 0;
+                const item2 = agrupadosReconteo.get(cod);
+                const fueContado2 = item2 !== undefined;
+                const fisico2 = fueContado2 ? item2.cant : 0;
 
                 // Un SKU cuenta como procesado si fue registrado en 1er Conteo o en Reconteo
                 if (fueContado1 || fueContado2) {
                     skusProcesados++;
-                    let pos = maestroItem.pos || '';
-                    let zona = pos.trim().charAt(0).toUpperCase();
-                    if (!zona.match(/[A-Z0-9]/)) zona = 'OTRO';
-                    if (statsZonas[zona]) {
-                        statsZonas[zona].procesados++;
+                    const zonaStat = statsZonas[maestroItem.zona];
+                    if (zonaStat) {
+                        zonaStat.procesados++;
                     }
                 }
 
@@ -242,38 +333,55 @@
                     pendientesReconteo++;
                 }
                 
-                let difGen = fueContado2 ? (fisico2 - teorico) : (fisico1 - teorico);
+                const difGen = fueContado2 ? (fisico2 - teorico) : (fisico1 - teorico);
                 if (difGen === 0) cuadrados++;
+            });
+
+            // KPIs Principales (actualización diferencial)
+            if (ultimoEstado.procesados !== skusProcesados) {
+                ultimoEstado.procesados = skusProcesados;
+                dom.kpiProcesados.innerText = skusProcesados;
             }
 
-            // KPIs Principales
-            document.getElementById('kpi-procesados').innerText = skusProcesados;
-            let pendientes = pendientesReconteo;
-            document.getElementById('kpi-pendientes').innerText = pendientes > 0 ? pendientes : 0;
+            const pendientes = pendientesReconteo;
+            const pendientesMostrados = pendientes > 0 ? pendientes : 0;
+            if (ultimoEstado.pendientes !== pendientesMostrados) {
+                ultimoEstado.pendientes = pendientesMostrados;
+                dom.kpiPendientes.innerText = pendientesMostrados;
+            }
 
-            let skusCerrados = totalMaestro - pendientes;
-            let pctAvance = totalMaestro > 0 ? ((skusCerrados / totalMaestro) * 100).toFixed(1) : 0;
-            document.getElementById('progreso-texto').innerText = `${pctAvance}%`;
-            document.getElementById('barra-progreso').style.width = `${pctAvance}%`;
+            const skusCerrados = totalMaestro - pendientes;
+            const pctAvance = totalMaestro > 0 ? ((skusCerrados / totalMaestro) * 100).toFixed(1) : 0;
+            const textoAvance = `${pctAvance}%`;
+            if (ultimoEstado.progreso !== textoAvance) {
+                ultimoEstado.progreso = textoAvance;
+                dom.progresoTexto.innerText = textoAvance;
+                dom.barraProgreso.style.width = textoAvance;
+            }
 
-            let eri = totalMaestro > 0 ? ((cuadrados / totalMaestro) * 100).toFixed(1) : 0;
-            const kpiEri = document.getElementById('kpi-eri');
-            kpiEri.innerText = `${eri}%`;
-            if(eri >= 95) kpiEri.style.color = 'var(--success)';
-            else if(eri >= 85) kpiEri.style.color = 'var(--warning)';
-            else kpiEri.style.color = 'var(--danger)';
+            const eri = totalMaestro > 0 ? ((cuadrados / totalMaestro) * 100).toFixed(1) : 0;
+            const textoEri = `${eri}%`;
+            const colorEri = eri >= 95 ? 'var(--success)' : (eri >= 85 ? 'var(--warning)' : 'var(--danger)');
+            if (ultimoEstado.eri !== textoEri) {
+                ultimoEstado.eri = textoEri;
+                dom.kpiEri.innerText = textoEri;
+            }
+            if (ultimoEstado.eriColor !== colorEri) {
+                ultimoEstado.eriColor = colorEri;
+                dom.kpiEri.style.color = colorEri;
+            }
 
-            // Zonas
+            // Zonas (actualización diferencial)
             let mejorZona = { nombre: '', pct: -1 };
             const zonasHtml = Object.keys(statsZonas).sort().map(z => {
-                let sz = statsZonas[z];
-                if(sz.total === 0) return ''; 
-                let pct = Math.round((sz.procesados / sz.total) * 100);
+                const sz = statsZonas[z];
+                if (sz.total === 0) return ''; 
+                const pct = Math.round((sz.procesados / sz.total) * 100);
                 
                 if (pct > mejorZona.pct && pct < 100) mejorZona = { nombre: z, pct: pct };
                 else if (pct === 100 && mejorZona.pct === -1) mejorZona = { nombre: z, pct: pct };
 
-                let colorZona = pct === 100 ? 'var(--success)' : 'var(--primary)';
+                const colorZona = pct === 100 ? 'var(--success)' : 'var(--primary)';
                 return `
                     <div class="zona-card">
                         <div class="zona-header">
@@ -285,12 +393,16 @@
                         </div>
                     </div>
                 `;
-            }).join('');
-            document.getElementById('zonas-vivo').innerHTML = zonasHtml || '<div style="color:#aaa; text-align:center;">Esperando datos de ubicaciones...</div>';
+            }).join('') || '<div style="color:#aaa; text-align:center;">Esperando datos de ubicaciones...</div>';
 
-            // Top Operadores
-            const topOps = Object.entries(statsOperadores).sort((a, b) => b[1] - a[1]);
-            document.getElementById('lista-operadores').innerHTML = topOps.length > 0 
+            if (ultimoEstado.zonasHtml !== zonasHtml) {
+                ultimoEstado.zonasHtml = zonasHtml;
+                dom.zonasVivo.innerHTML = zonasHtml;
+            }
+
+            // Top Operadores (actualización diferencial)
+            const topOps = Array.from(statsOperadores.entries()).sort((a, b) => b[1] - a[1]);
+            const opsHtml = topOps.length > 0 
                 ? topOps.map((op, index) => `
                     <div class="op-card">
                         <div class="op-rank">#${index + 1}</div>
@@ -300,9 +412,14 @@
                 `).join('')
                 : '<div style="color:#aaa; text-align:center;">Esperando datos...</div>';
 
-            // Feed 1er Conteo (fade-in solo en el primer item nuevo)
-            const feed = ultimosRegistros.reverse().slice(0, 20);
-            document.getElementById('feed-vivo').innerHTML = feed.length > 0
+            if (ultimoEstado.opsHtml !== opsHtml) {
+                ultimoEstado.opsHtml = opsHtml;
+                dom.listaOperadores.innerHTML = opsHtml;
+            }
+
+            // Feed 1er Conteo O(1) (actualización diferencial, fade-in solo en el primer item nuevo)
+            const feed = obtenerUltimosRegistros(rawDataRegistros, 20);
+            const feedHtml = feed.length > 0
                 ? feed.map((f, idx) => `
                     <div class="feed-item ${idx === 0 ? 'fade-in' : ''}">
                         <div>
@@ -313,10 +430,15 @@
                     </div>
                 `).join('')
                 : '<div style="color:#aaa; text-align:center;">Sin actividad reciente...</div>';
+
+            if (ultimoEstado.feedHtml !== feedHtml) {
+                ultimoEstado.feedHtml = feedHtml;
+                dom.feedVivo.innerHTML = feedHtml;
+            }
                 
-            // Reconteo Auditoría (fade-in solo en el primer item nuevo)
-            const ultimosReconteos = Object.values(rawDataReconteo).reverse().slice(0, 20);
-            document.getElementById('reconteo-vivo').innerHTML = ultimosReconteos.length > 0
+            // Reconteo Auditoría O(1) (actualización diferencial, fade-in solo en el primer item nuevo)
+            const ultimosReconteos = obtenerUltimosRegistros(rawDataReconteo, 20);
+            const reconteoHtml = ultimosReconteos.length > 0
                 ? ultimosReconteos.map((r, idx) => `
                     <div class="reconteo-item ${idx === 0 ? 'fade-in' : ''}">
                         <div>
@@ -328,8 +450,13 @@
                 `).join('')
                 : '<div style="color:#aaa; text-align:center; margin-top:20px;">Sin actividad reciente...</div>';
 
-            // Marquesina (News Ticker)
-            let noticias = [];
+            if (ultimoEstado.reconteoHtml !== reconteoHtml) {
+                ultimoEstado.reconteoHtml = reconteoHtml;
+                dom.reconteoVivo.innerHTML = reconteoHtml;
+            }
+
+            // Marquesina (News Ticker) sin reflow forzado ni reinicio a mitad de lectura
+            const noticias = [];
             if (topOps.length > 0) noticias.push(`🏆 MVP ACTUAL: ¡${topOps[0][0]} lidera la operación con ${topOps[0][1]} SKUs procesados!`);
             if (pendientes > 0) noticias.push(`📦 META EN LA MIRA: Faltan solo ${pendientes} códigos pendientes por cerrar en reconteo.`);
             else if (pendientes <= 0 && totalMaestro > 0) noticias.push(`✅ ¡INVENTARIO FINALIZADO! Todos los códigos y reconteos han sido verificados.`);
@@ -337,63 +464,89 @@
             if (skusProcesados > 0) noticias.push(`🎯 PRECISIÓN DE EQUIPO: Nuestra exactitud actual es del ${eri}%.`);
             
             const textoMarquesina = noticias.join(' &nbsp;&nbsp;&nbsp; | &nbsp;&nbsp;&nbsp; ');
-            const tickerEl = document.getElementById('ticker-content');
-            if (textoMarquesina && tickerEl.innerHTML !== textoMarquesina) {
-                tickerEl.innerHTML = textoMarquesina;
-                tickerEl.style.animation = 'none';
-                tickerEl.offsetHeight; 
-                tickerEl.style.animation = 'tickerAnim 35s linear infinite';
+            if (textoMarquesina) {
+                if (!tickerInicializado) {
+                    tickerInicializado = true;
+                    tickerTextoActual = textoMarquesina;
+                    dom.tickerContent.innerHTML = textoMarquesina;
+                } else if (textoMarquesina !== tickerTextoActual) {
+                    tickerTextoPendiente = textoMarquesina;
+                }
             }
         }
 
-        // --- SISTEMA DE AUTO-SCROLL INTELIGENTE (Se detiene por completo en Modo Suspensión) ---
-        function iniciarAutoScroll(elementId, velocidad) {
-            const el = document.getElementById(elementId);
-            if(!el) return;
-            
-            let isHovered = false;
-            let timeoutReset;
-            let animId = null;
+        // --- SISTEMA DE AUTO-SCROLL UNIFICADO (Un solo requestAnimationFrame para los 4 paneles) ---
+        const scrollPanels = [];
+        let scrollAnimId = null;
 
-            el.addEventListener('mouseenter', () => isHovered = true);
-            el.addEventListener('mouseleave', () => isHovered = false);
-            el.addEventListener('touchstart', () => isHovered = true, { passive: true });
-            el.addEventListener('touchend', () => { setTimeout(() => isHovered = false, 1000); }, { passive: true });
+        function registrarPanelAutoScroll(el, velocidad) {
+            if (!el) return;
+            const panelState = {
+                el,
+                velocidad,
+                isHovered: false,
+                resetTimer: null,
+                touchTimer: null
+            };
 
-            function scrollStep() {
-                if (isIdle) {
-                    animId = null;
-                    return;
-                }
-                if (!isHovered && el.scrollHeight > el.clientHeight) {
-                    el.scrollTop += velocidad;
-                    
+            el.addEventListener('mouseenter', () => { panelState.isHovered = true; });
+            el.addEventListener('mouseleave', () => { panelState.isHovered = false; });
+            el.addEventListener('touchstart', () => {
+                panelState.isHovered = true;
+                clearTimeout(panelState.touchTimer);
+            }, { passive: true });
+            el.addEventListener('touchend', () => {
+                clearTimeout(panelState.touchTimer);
+                panelState.touchTimer = setTimeout(() => { panelState.isHovered = false; }, 1000);
+            }, { passive: true });
+
+            scrollPanels.push(panelState);
+        }
+
+        function tickAutoScroll() {
+            if (isIdle || document.hidden) {
+                scrollAnimId = null;
+                return;
+            }
+
+            for (let i = 0; i < scrollPanels.length; i++) {
+                const p = scrollPanels[i];
+                const el = p.el;
+                if (!p.isHovered && el.scrollHeight > el.clientHeight) {
+                    el.scrollTop += p.velocidad;
                     if (Math.ceil(el.scrollTop + el.clientHeight) >= el.scrollHeight) {
-                        isHovered = true; 
-                        clearTimeout(timeoutReset);
-                        timeoutReset = setTimeout(() => {
+                        p.isHovered = true;
+                        clearTimeout(p.resetTimer);
+                        p.resetTimer = setTimeout(() => {
                             el.scrollTo({ top: 0, behavior: 'smooth' });
-                            setTimeout(() => isHovered = false, 1000);
+                            setTimeout(() => { p.isHovered = false; }, 1000);
                         }, 2000);
                     }
                 }
-                animId = requestAnimationFrame(scrollStep);
             }
-            
-            scrollResumers.push(() => {
-                if (!animId && !isIdle) {
-                    animId = requestAnimationFrame(scrollStep);
-                }
-            });
 
-            animId = requestAnimationFrame(scrollStep);
+            scrollAnimId = requestAnimationFrame(tickAutoScroll);
+        }
+
+        function iniciarLoopScrollUnificado() {
+            if (!scrollAnimId && !isIdle && !document.hidden && scrollPanels.length > 0) {
+                scrollAnimId = requestAnimationFrame(tickAutoScroll);
+            }
+        }
+
+        function detenerLoopScrollUnificado() {
+            if (scrollAnimId) {
+                cancelAnimationFrame(scrollAnimId);
+                scrollAnimId = null;
+            }
         }
 
         setTimeout(() => {
-            iniciarAutoScroll('zonas-vivo', 0.5);
-            iniciarAutoScroll('lista-operadores', 0.5);
-            iniciarAutoScroll('feed-vivo', 0.8); 
-            iniciarAutoScroll('reconteo-vivo', 0.8);
+            registrarPanelAutoScroll(dom.zonasVivo, 0.5);
+            registrarPanelAutoScroll(dom.listaOperadores, 0.5);
+            registrarPanelAutoScroll(dom.feedVivo, 0.8);
+            registrarPanelAutoScroll(dom.reconteoVivo, 0.8);
+            iniciarLoopScrollUnificado();
         }, 2000);
 
     </script>
@@ -434,6 +587,13 @@
             opacity: 0.15;
             filter: blur(8px) grayscale(50%);
             pointer-events: none;
+        }
+
+        /* Pausar animaciones CSS infinitas en suspensión para ahorrar CPU/GPU en la TV */
+        body.idle-active .ticker-content,
+        body.idle-active .header .fa-beat,
+        body.idle-active .ticker-title .fa-fade {
+            animation-play-state: paused !important;
         }
 
         .idle-overlay {
@@ -504,7 +664,7 @@
         .ticker-wrap { position: fixed; bottom: 0; left: 0; width: 100%; height: 45px; background: #1e293b; border-top: 3px solid var(--primary); overflow: hidden; display: flex; align-items: center; z-index: 1000; box-shadow: 0 -5px 15px rgba(0,0,0,0.5); }
         .ticker-title { background: var(--primary); color: white; font-weight: 800; padding: 0 20px; height: 100%; display: flex; align-items: center; position: relative; z-index: 1001; text-transform: uppercase; letter-spacing: 1px; box-shadow: 5px 0 15px rgba(0,0,0,0.3); }
         .ticker-news { width: 100%; height: 100%; overflow: hidden; position: relative; display: flex; align-items: center; }
-        .ticker-content { white-space: nowrap; padding-left: 100%; font-size: 1.2rem; color: #f8fafc; font-weight: 600; animation: tickerAnim 35s linear infinite; }
+        .ticker-content { white-space: nowrap; padding-left: 100%; font-size: 1.2rem; color: #f8fafc; font-weight: 600; animation: tickerAnim 35s linear infinite; will-change: transform; }
         @keyframes tickerAnim { 0% { transform: translateX(0); } 100% { transform: translateX(-100%); } }
 
         /* RESPONSIVE DESIGN */
