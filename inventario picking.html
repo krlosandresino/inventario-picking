@@ -34,9 +34,27 @@
         });
 
         let inventarioMaestro = [];
+        let mapaMaestro = new Map();
+        let rawRegistrosGlobal = {};
+        let rawIncidenciasGlobal = {};
+        let mapaContadosGlobal = new Map();
+        let registrosInicializados = false;
+        let incidenciasInicializadas = false;
+
         let usuarioActual = "";
         let registroIdCorte = null; 
         let unsubscribeMensajes = null;
+
+        let audioCtxGlobal = null;
+        let bateriaInicializada = false;
+        let batteryRefGlobal = null;
+        let enviandoRegistro = false;
+        let enviandoIncidencia = false;
+
+        let debounceTimerRegistros = null;
+        let debounceTimerIncidencias = null;
+        let ultimoHtmlIngresos = null;
+        let ultimoHtmlIncidencias = null;
 
         window.toggleDarkMode = () => {
             document.body.classList.toggle('dark-mode');
@@ -69,30 +87,35 @@
                 else { navigator.vibrate([100, 50, 100]); }
             }
             try {
-                const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-                const osc = audioCtx.createOscillator();
-                const gain = audioCtx.createGain();
+                if (!audioCtxGlobal) {
+                    audioCtxGlobal = new (window.AudioContext || window.webkitAudioContext)();
+                }
+                if (audioCtxGlobal.state === 'suspended') {
+                    audioCtxGlobal.resume();
+                }
+                const osc = audioCtxGlobal.createOscillator();
+                const gain = audioCtxGlobal.createGain();
                 osc.connect(gain);
-                gain.connect(audioCtx.destination);
+                gain.connect(audioCtxGlobal.destination);
                 if (tipo === 'ok') {
                     osc.type = 'sine';
-                    osc.frequency.setValueAtTime(987.77, audioCtx.currentTime);
-                    osc.frequency.setValueAtTime(1318.51, audioCtx.currentTime + 0.08);
-                    gain.gain.setValueAtTime(0, audioCtx.currentTime);
-                    gain.gain.linearRampToValueAtTime(0.15, audioCtx.currentTime + 0.02);
-                    gain.gain.linearRampToValueAtTime(0.15, audioCtx.currentTime + 0.1);
-                    gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.2);
+                    osc.frequency.setValueAtTime(987.77, audioCtxGlobal.currentTime);
+                    osc.frequency.setValueAtTime(1318.51, audioCtxGlobal.currentTime + 0.08);
+                    gain.gain.setValueAtTime(0, audioCtxGlobal.currentTime);
+                    gain.gain.linearRampToValueAtTime(0.15, audioCtxGlobal.currentTime + 0.02);
+                    gain.gain.linearRampToValueAtTime(0.15, audioCtxGlobal.currentTime + 0.1);
+                    gain.gain.linearRampToValueAtTime(0, audioCtxGlobal.currentTime + 0.2);
                     osc.start();
-                    osc.stop(audioCtx.currentTime + 0.2);
+                    osc.stop(audioCtxGlobal.currentTime + 0.2);
                 } else {
                     osc.type = 'triangle';
-                    osc.frequency.setValueAtTime(300, audioCtx.currentTime);
-                    osc.frequency.exponentialRampToValueAtTime(150, audioCtx.currentTime + 0.25);
-                    gain.gain.setValueAtTime(0, audioCtx.currentTime);
-                    gain.gain.linearRampToValueAtTime(0.15, audioCtx.currentTime + 0.02);
-                    gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.25);
+                    osc.frequency.setValueAtTime(300, audioCtxGlobal.currentTime);
+                    osc.frequency.exponentialRampToValueAtTime(150, audioCtxGlobal.currentTime + 0.25);
+                    gain.gain.setValueAtTime(0, audioCtxGlobal.currentTime);
+                    gain.gain.linearRampToValueAtTime(0.15, audioCtxGlobal.currentTime + 0.02);
+                    gain.gain.linearRampToValueAtTime(0, audioCtxGlobal.currentTime + 0.25);
                     osc.start();
-                    osc.stop(audioCtx.currentTime + 0.25);
+                    osc.stop(audioCtxGlobal.currentTime + 0.25);
                 }
             } catch(e) { console.log("Audio no soportado"); }
         };
@@ -130,21 +153,31 @@
         });
         
         window.iniciarMonitorBateria = (nombreUsuario) => {
-            if ('getBattery' in navigator) {
-                navigator.getBattery().then(function(battery) {
-                    function actualizarBateriaEnFirebase() {
-                        if (nombreUsuario && nombreUsuario !== "ANÓNIMO") {
-                            set(ref(db, 'baterias_operarios/' + nombreUsuario.toUpperCase()), {
-                                nivel: battery.level,
-                                cargando: battery.charging
-                            });
-                        }
-                    }
-                    actualizarBateriaEnFirebase();
+            if (!('getBattery' in navigator)) return;
+
+            const actualizarBateriaEnFirebase = () => {
+                if (batteryRefGlobal && usuarioActual && usuarioActual !== "ANÓNIMO") {
+                    set(ref(db, 'baterias_operarios/' + usuarioActual.toUpperCase()), {
+                        nivel: batteryRefGlobal.level,
+                        cargando: batteryRefGlobal.charging
+                    });
+                }
+            };
+
+            if (bateriaInicializada && batteryRefGlobal) {
+                actualizarBateriaEnFirebase();
+                return;
+            }
+
+            navigator.getBattery().then(function(battery) {
+                batteryRefGlobal = battery;
+                if (!bateriaInicializada) {
+                    bateriaInicializada = true;
                     battery.addEventListener('levelchange', actualizarBateriaEnFirebase);
                     battery.addEventListener('chargingchange', actualizarBateriaEnFirebase);
-                });
-            }
+                }
+                actualizarBateriaEnFirebase();
+            });
         };
 
         window.onload = () => { document.getElementById('userOp').focus(); };
@@ -174,6 +207,9 @@
                     const data = snapshot.val();
                     if (data.pin === pin && data.accesos && data.accesos.picking) {
                         usuarioActual = usuarioFormat;
+                        ultimoHtmlIngresos = null;
+                        ultimoHtmlIncidencias = null;
+
                         document.getElementById('displayUsuario').innerText = "👤 Op: " + usuarioActual;
                         document.getElementById('loginOverlayOp').style.display = 'none';
                         solicitarWakeLock();
@@ -214,12 +250,13 @@
                             });
                         }
                         
-                        get(dbRefRegistros).then((snapshot) => {
-                            renderizadoOptimizado(snapshot.val(), 'cuerpoRegistros', 'ingresos');
-                        });
-                        get(dbRefIncidencias).then((snapshot) => {
-                            renderizadoOptimizado(snapshot.val(), 'cuerpoIncidencias', 'incidencias');
-                        });
+                        // Renderizar directo desde caché en memoria sin lecturas extra a Firebase
+                        if (registrosInicializados) {
+                            renderizadoOptimizado(rawRegistrosGlobal, 'cuerpoRegistros', 'ingresos');
+                        }
+                        if (incidenciasInicializadas) {
+                            renderizadoOptimizado(rawIncidenciasGlobal, 'cuerpoIncidencias', 'incidencias');
+                        }
 
                         if (document.getElementById('sectionPicking').style.display === 'block') {
                             document.getElementById('codigoBuscado').focus();
@@ -246,14 +283,12 @@
 
         window.limpiarVistaVisual = () => {
             if(confirm("¿Limpiar tu historial visual en esta pantalla? (No borra datos del servidor)")) {
-                get(dbRefRegistros).then((snapshot) => {
-                    const data = snapshot.val();
-                    if (data) {
-                        const keys = Object.keys(data);
-                        registroIdCorte = keys[keys.length - 1]; 
-                        document.getElementById('cuerpoRegistros').innerHTML = "";
-                    }
-                });
+                const keys = Object.keys(rawRegistrosGlobal || {});
+                if (keys.length > 0) {
+                    registroIdCorte = keys[keys.length - 1];
+                }
+                ultimoHtmlIngresos = "";
+                document.getElementById('cuerpoRegistros').innerHTML = "";
             }
         };
 
@@ -267,58 +302,141 @@
                 document.getElementById('iconoMensaje').style.display = 'none';
                 document.getElementById('historialMensaje').style.display = 'none';
                 usuarioActual = "";
+                ultimoHtmlIngresos = null;
+                ultimoHtmlIncidencias = null;
                 document.getElementById('displayUsuario').innerText = "👤 Op: -";
                 document.getElementById('userOp').value = "";
                 document.getElementById('pinOp').value = "";
                 document.getElementById('cuerpoRegistros').innerHTML = "";
                 document.getElementById('cuerpoIncidencias').innerHTML = "";
                 document.getElementById('loginOverlayOp').style.display = 'flex';
+                if (wakeLock !== null) {
+                    try { wakeLock.release().then(() => { wakeLock = null; }); }
+                    catch (err) { console.log(err); }
+                }
                 document.getElementById('userOp').focus();
             }
         };
 
-        function actualizarDashboard(registros) {
+        function reconstruirMapaContados(registros) {
+            mapaContadosGlobal.clear();
+            if (!registros) return;
+            for (const key in registros) {
+                const r = registros[key];
+                if (!r || r.cod === undefined) continue;
+                const codKey = String(r.cod).trim();
+                let entry = mapaContadosGlobal.get(codKey);
+                if (!entry) {
+                    entry = { total: 0, usuarios: new Set() };
+                    mapaContadosGlobal.set(codKey, entry);
+                }
+                entry.total += parseFloat(r.cant || 0);
+                if (r.usuario) entry.usuarios.add(r.usuario);
+            }
+        }
+
+        function actualizarAvisoContadoActual() {
+            const avisoEl = document.getElementById('avisoYaContado');
+            if (!avisoEl) return;
+            const resBox = document.getElementById('resultadoBusqueda');
+            if (!resBox || resBox.style.display === 'none') {
+                avisoEl.style.display = 'none';
+                return;
+            }
+            const cod = document.getElementById('codigoBuscado').value.trim();
+            const info = mapaContadosGlobal.get(cod);
+            if (info) {
+                const ops = Array.from(info.usuarios).join(', ');
+                avisoEl.innerText = `⚠️ Ya contado: ${info.total} unds (${ops || 'Registrado'})`;
+                avisoEl.style.display = 'block';
+            } else {
+                avisoEl.style.display = 'none';
+            }
+        }
+
+        function actualizarDashboard() {
             if (!inventarioMaestro.length) {
                 document.getElementById('barrita').style.width = "0%";
                 document.getElementById('textoAvance').innerText = `Avance: 0% (0/0 SKUs)`;
                 return;
             }
-            const codigosContados = new Set(Object.values(registros || {}).map(r => r.cod));
             const totalMaestro = inventarioMaestro.length;
-            const avance = codigosContados.size;
-            const porcentaje = Math.round((avance / totalMaestro) * 100);
+            const avance = mapaContadosGlobal.size;
+            const porcentaje = Math.min(Math.round((avance / totalMaestro) * 100), 100);
             document.getElementById('barrita').style.width = porcentaje + "%";
             document.getElementById('textoAvance').innerText = `Avance: ${porcentaje}% (${avance}/${totalMaestro} SKUs)`;
         }
 
-        // --- SOLUCIÓN APLICADA: onValue en lugar de get para leer en tiempo real ---
+        // --- LECTURA EN TIEMPO REAL DEL MAESTRO CON ÍNDICE O(1) ---
         onValue(dbRefMaestro, (snapshot) => {
             const data = snapshot.val();
+            mapaMaestro.clear();
             if (data) {
                 inventarioMaestro = Object.values(data);
+                for (let i = 0; i < inventarioMaestro.length; i++) {
+                    const item = inventarioMaestro[i];
+                    if (item && item.cod !== undefined) {
+                        mapaMaestro.set(String(item.cod).trim(), item);
+                    }
+                }
                 document.getElementById('sectionPicking').style.display = 'block';
                 if(navigator.onLine) document.getElementById('statusInv').innerText = "🛜📶 INVENTARIO EN LÍNEA";
             } else {
                 inventarioMaestro = [];
             }
-            // Actualizar la barra y el conteo inmediatamente sin recargar
-            get(dbRefRegistros).then(s => actualizarDashboard(s.val()));
+            actualizarDashboard();
         });
+
+        function inyectarFilasFragment(tabla, html) {
+            tabla.innerHTML = "";
+            if (!html) return;
+            const fragment = document.createDocumentFragment();
+            const tempTbody = document.createElement('tbody');
+            tempTbody.innerHTML = html;
+            while (tempTbody.firstChild) {
+                fragment.appendChild(tempTbody.firstChild);
+            }
+            tabla.appendChild(fragment);
+        }
 
         function renderizadoOptimizado(data, elementId, tipo) {
             const tabla = document.getElementById(elementId);
-            if (!data) { tabla.innerHTML = ""; return; }
-            if (tipo === 'ingresos') actualizarDashboard(data);
+            if (!tabla) return;
 
-            const keys = Object.keys(data).reverse();
+            if (tipo === 'ingresos') {
+                reconstruirMapaContados(data);
+                actualizarDashboard();
+                actualizarAvisoContadoActual();
+            }
+
+            if (!usuarioActual) return;
+
+            if (!data) {
+                if (tipo === 'ingresos') {
+                    if (ultimoHtmlIngresos !== "") {
+                        ultimoHtmlIngresos = "";
+                        tabla.innerHTML = "";
+                    }
+                } else {
+                    if (ultimoHtmlIncidencias !== "") {
+                        ultimoHtmlIncidencias = "";
+                        tabla.innerHTML = "";
+                    }
+                }
+                return;
+            }
+
+            const keys = Object.keys(data);
             let html = "";
             
-            keys.forEach(key => {
-                if (tipo === 'ingresos' && registroIdCorte && key <= registroIdCorte) return;
+            for (let i = keys.length - 1; i >= 0; i--) {
+                const key = keys[i];
+                if (tipo === 'ingresos' && registroIdCorte && key <= registroIdCorte) break;
 
                 const item = data[key];
+                if (!item) continue;
                 
-                if (item.usuario !== usuarioActual && usuarioActual !== "") return;
+                if (item.usuario !== usuarioActual && usuarioActual !== "") continue;
 
                 if (tipo === 'ingresos') {
                     const nombreOriginal = item.nom || '';
@@ -342,49 +460,132 @@
                         </td>
                     </tr>`;
                 }
-            });
-            tabla.innerHTML = html;
-            
-            if (tipo === 'ingresos') { filtrarHistorial(); }
+            }
+
+            // Solo tocar el DOM si cambiaron los registros propios del operario
+            if (tipo === 'ingresos') {
+                if (html === ultimoHtmlIngresos) return;
+                ultimoHtmlIngresos = html;
+                inyectarFilasFragment(tabla, html);
+                filtrarHistorial();
+            } else {
+                if (html === ultimoHtmlIncidencias) return;
+                ultimoHtmlIncidencias = html;
+                inyectarFilasFragment(tabla, html);
+            }
         }
 
         window.registrarEnNube = () => {
-            const cant = document.getElementById('cantidadContada').value;
-            if (!cant) { emitirSonido('error'); return; } 
+            if (enviandoRegistro) return;
+
+            const inputCod = document.getElementById('codigoBuscado');
+            const inputCant = document.getElementById('cantidadContada');
+            const btnIngresar = document.querySelector('#resultadoBusqueda .btn-main');
+            const cod = inputCod.value.trim();
+            const cant = inputCant.value.trim();
+            const cantNum = parseFloat(cant);
+
+            if (!cod || cant === "" || isNaN(cantNum) || cantNum < 0) {
+                emitirSonido('error');
+                inputCant.focus();
+                return;
+            }
+
+            enviandoRegistro = true;
+            inputCant.disabled = true;
+            if (btnIngresar) {
+                btnIngresar.disabled = true;
+                btnIngresar.style.opacity = "0.65";
+                btnIngresar.innerText = "⏳ GUARDANDO...";
+            }
+
             push(dbRefRegistros, {
-                cod: document.getElementById('codigoBuscado').value,
+                cod: cod,
                 nom: document.getElementById('resNombre').innerText,
                 pos: document.getElementById('resPosicion').innerText,
                 cant: cant, 
                 teorico: document.getElementById('resNombre').dataset.stock, 
                 fecha: new Date().toLocaleString(),
                 usuario: usuarioActual 
+            }).then(() => {
+                emitirSonido('ok'); 
+                inputCod.value = "";
+                inputCant.value = "";
+                document.getElementById('resultadoBusqueda').style.display = 'none';
+                const avisoEl = document.getElementById('avisoYaContado');
+                if (avisoEl) avisoEl.style.display = 'none';
+            }).catch(() => {
+                emitirSonido('error');
+                alert("Error al guardar. Revisa tu conexión.");
+            }).finally(() => {
+                enviandoRegistro = false;
+                inputCant.disabled = false;
+                if (btnIngresar) {
+                    btnIngresar.disabled = false;
+                    btnIngresar.style.opacity = "1";
+                    btnIngresar.innerText = "INGRESAR";
+                }
+                inputCod.focus();
             });
-            emitirSonido('ok'); 
-            document.getElementById('codigoBuscado').value = "";
-            document.getElementById('cantidadContada').value = "";
-            document.getElementById('resultadoBusqueda').style.display = 'none';
-            document.getElementById('codigoBuscado').focus();
         };
 
         window.enviarIncidencia = () => {
+            if (enviandoIncidencia) return;
+
             const cod = document.getElementById('fueracod').value.trim();
             const pos = document.getElementById('fuerapos').value.trim();
             const cant = document.getElementById('fueracant').value.trim();
             if (!cod || !pos || !cant) { emitirSonido('error'); alert("Rellene todos los campos"); return; }
+
+            enviandoIncidencia = true;
+            const btnGuardar = document.querySelector('#modalInc .btn-main');
+            if (btnGuardar) {
+                btnGuardar.disabled = true;
+                btnGuardar.style.opacity = "0.65";
+                btnGuardar.innerText = "⏳ Guardando...";
+            }
+
             push(dbRefIncidencias, { 
                 comentario: `Cód: ${cod} | Ubi: ${pos} | Cant: ${cant}`, 
                 fecha: new Date().toLocaleString(),
                 usuario: usuarioActual,
                 detalles: { cod, pos, cant }
+            }).then(() => {
+                emitirSonido('ok'); 
+                document.getElementById('fueracod').value = "";
+                document.getElementById('fuerapos').value = "";
+                document.getElementById('fueracant').value = "";
+                cerrarModal();
+            }).catch(() => {
+                emitirSonido('error');
+                alert("Error al guardar incidencia. Revisa tu conexión.");
+            }).finally(() => {
+                enviandoIncidencia = false;
+                if (btnGuardar) {
+                    btnGuardar.disabled = false;
+                    btnGuardar.style.opacity = "1";
+                    btnGuardar.innerText = "Guardar";
+                }
             });
-            emitirSonido('ok'); 
-            document.getElementById('fueracod').value = ""; document.getElementById('fuerapos').value = ""; document.getElementById('fueracant').value = "";
-            cerrarModal();
         };
 
-        onValue(dbRefRegistros, (snap) => renderizadoOptimizado(snap.val(), 'cuerpoRegistros', 'ingresos'));
-        onValue(dbRefIncidencias, (snap) => renderizadoOptimizado(snap.val(), 'cuerpoIncidencias', 'incidencias'));
+        onValue(dbRefRegistros, (snap) => {
+            rawRegistrosGlobal = snap.val() || {};
+            registrosInicializados = true;
+            clearTimeout(debounceTimerRegistros);
+            debounceTimerRegistros = setTimeout(() => {
+                renderizadoOptimizado(rawRegistrosGlobal, 'cuerpoRegistros', 'ingresos');
+            }, 150);
+        });
+
+        onValue(dbRefIncidencias, (snap) => {
+            rawIncidenciasGlobal = snap.val() || {};
+            incidenciasInicializadas = true;
+            clearTimeout(debounceTimerIncidencias);
+            debounceTimerIncidencias = setTimeout(() => {
+                renderizadoOptimizado(rawIncidenciasGlobal, 'cuerpoIncidencias', 'incidencias');
+            }, 150);
+        });
 
         window.abrirModal = () => { document.getElementById('modalInc').style.display='flex'; document.getElementById('fueracod').focus(); };
         window.cerrarModal = () => document.getElementById('modalInc').style.display='none';
@@ -397,41 +598,48 @@
         };
 
         document.getElementById('codigoBuscado').addEventListener('input', function() {
-            const producto = inventarioMaestro.find(p => p.cod === this.value.trim());
+            const codBuscado = this.value.trim();
+            const producto = mapaMaestro.get(codBuscado);
             if (producto) {
                 document.getElementById('resultadoBusqueda').style.display = 'block';
                 document.getElementById('resNombre').innerText = producto.nom;
                 document.getElementById('resPosicion').innerText = producto.pos;
                 document.getElementById('resNombre').dataset.stock = producto.stock;
+                actualizarAvisoContadoActual();
                 document.getElementById('cantidadContada').focus();
-            } else { document.getElementById('resultadoBusqueda').style.display = 'none'; }
+            } else {
+                document.getElementById('resultadoBusqueda').style.display = 'none';
+                const avisoEl = document.getElementById('avisoYaContado');
+                if (avisoEl) avisoEl.style.display = 'none';
+            }
         });
 
         window.filtrarHistorial = () => {
             const query = document.getElementById('buscarEnHistorial').value.trim();
-            const filas = document.querySelectorAll('#cuerpoRegistros tr');
-            filas.forEach(fila => {
+            const filas = document.getElementById('cuerpoRegistros').children;
+            for (let i = 0; i < filas.length; i++) {
+                const fila = filas[i];
                 const celdaCodigo = fila.querySelector('.codigo-celda');
                 if (celdaCodigo) {
                     const codigoTexto = celdaCodigo.childNodes[0].textContent.trim();
-                    if (codigoTexto.includes(query)) { fila.style.display = ''; } 
-                    else { fila.style.display = 'none'; }
+                    fila.style.display = (!query || codigoTexto.includes(query)) ? '' : 'none';
                 }
-            });
+            }
         };
     </script>
     <style>
         :root { --primary: #1a73e8; --danger: #d93025; --warning: #f9ab00; --success: #34a853; --bg: #f8f9fa; }
         body { font-family: 'Segoe UI', sans-serif; background: var(--bg); margin: 0; padding: 10px; display: flex; flex-direction: column; align-items: center; user-select: none; transition: background 0.3s, color 0.3s; }
-        .container { width: 100%; max-width: 450px; background: white; padding: 15px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin-bottom: 12px; transition: background 0.3s; }
+        .container { width: 100%; max-width: 450px; background: white; padding: 15px; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); margin-bottom: 12px; transition: background 0.3s; box-sizing: border-box; }
         input { width: 100%; padding: 12px; margin: 5px 0; border: 1px solid #ddd; border-radius: 6px; box-sizing: border-box; font-size: 1rem; }
         .result-card { background: #f1f8ff; padding: 12px; border-radius: 8px; margin-top: 5px; transition: background 0.3s; }
         .ubicacion-valor { font-size: 2.2rem; font-weight: 800; color: var(--danger); text-align: center; display: block; }
+        .aviso-contado { display: none; background: #fff4cc; color: #92400e; border: 1px solid #fde68a; border-radius: 6px; padding: 6px 8px; margin: 6px 0; font-size: 0.78rem; font-weight: bold; text-align: center; }
         .btn-main { background: var(--primary); color: white; border: none; padding: 15px; border-radius: 6px; width: 100%; font-weight: bold; cursor: pointer; }
         .btn-inc { background: var(--warning); color: black; border: none; padding: 12px; border-radius: 6px; font-weight: bold; cursor: pointer; width: 100%; margin-top: 10px; }
         .btn-clear-view { background: #f1f3f4; color: #5f6368; border: 1px solid #dadce0; padding: 6px 12px; border-radius: 6px; font-size: 0.7rem; font-weight: bold; cursor: pointer; display: flex; align-items: center; gap: 5px; margin-top: 10px; }
         .modal { position: fixed; top:0; left:0; width:100%; height:100%; background: rgba(0,0,0,0.6); display:none; justify-content:center; align-items:center; z-index:100; }
-        .modal-content { background: white; padding: 20px; border-radius: 12px; width: 90%; max-width: 350px; }
+        .modal-content { background: white; padding: 20px; border-radius: 12px; width: 90%; max-width: 350px; box-sizing: border-box; }
         table { width: 100%; border-collapse: collapse; font-size: 0.8rem; margin-top: 8px; }
         th, td { padding: 10px 5px; border-bottom: 1px solid #eee; text-align: left; vertical-align: middle; }
         .section-title { font-size: 0.8rem; font-weight: bold; color: #555; border-bottom: 1px solid #eee; padding-bottom: 5px; margin-top: 10px; }
@@ -441,7 +649,7 @@
         .scrollable-table { max-height: 500px; overflow-y: auto; margin-top: 5px; }
         
         #loginOverlayOp { position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 1000; }
-        .login-card-op { background: white; padding: 30px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); width: 90%; max-width: 300px; text-align: center; }
+        .login-card-op { background: white; padding: 30px; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); width: 90%; max-width: 300px; text-align: center; box-sizing: border-box; }
         .login-card-op h2 { margin-top: 0; color: #333; font-size: 1.2rem; }
         .login-card-op input { width: 100%; padding: 12px; margin: 15px 0; border: 1px solid #ddd; border-radius: 6px; box-sizing: border-box; font-size: 1rem; text-align: center; }
         .btn-login-op { width: 100%; background: var(--primary); color: white; border: none; padding: 12px; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 1rem; transition: opacity 0.3s; }
@@ -473,6 +681,7 @@
         body.dark-mode .container, body.dark-mode .modal-content, body.dark-mode .login-card-op { background: #1e1e1e; color: #e0e0e0; border: 1px solid #333; box-shadow: none; }
         body.dark-mode input { background: #2d2d2d; border-color: #444; color: white; }
         body.dark-mode .result-card { background: #2d2d2d; }
+        body.dark-mode .aviso-contado { background: #422006; color: #fde68a; border-color: #92400e; }
         body.dark-mode th, body.dark-mode td { border-bottom: 1px solid #333; }
         body.dark-mode .section-title { color: #bbb; border-bottom: 1px solid #333; }
         body.dark-mode .btn-clear-view { background: #2d2d2d; border-color: #444; color: #ccc; }
@@ -525,6 +734,7 @@
         <div id="resultadoBusqueda" class="result-card" style="display:none;">
             <div id="resNombre" style="font-weight:bold; font-size:0.85rem"></div>
             <span class="ubicacion-valor" id="resPosicion"></span>
+            <div id="avisoYaContado" class="aviso-contado"></div>
             <input type="number" id="cantidadContada" inputmode="numeric" placeholder="Cantidad">
             <button onclick="registrarEnNube()" class="btn-main">INGRESAR</button>
         </div>
