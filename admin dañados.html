@@ -77,7 +77,7 @@
         .main-content { display: grid; grid-template-columns: 2.5fr 1fr; gap: 20px; align-items: start; }
         .panel { background: white; padding: 20px; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); overflow: hidden; }
 
-        .scroll-area { max-height: 500px; overflow-y: auto; overflow-x: auto; border: 1px solid #eee; border-radius: 5px; }
+        .scroll-area { max-height: 500px; overflow-y: auto; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid #eee; border-radius: 5px; }
         table { width: 100%; border-collapse: collapse; min-width: 500px; }
         thead th { position: sticky; top: 0; background: #f8f9fa; z-index: 10; box-shadow: 0 1px 2px rgba(0,0,0,0.1); }
         th { text-align: left; padding: 12px; font-size: 0.85em; border-bottom: 2px solid #dee2e6; user-select: none; }
@@ -158,6 +158,7 @@
                     </thead>
                     <tbody id="liveTable"></tbody>
                 </table>
+                <div id="sentinelaDanados" style="height: 1px;"></div>
             </div>
         </div>
 
@@ -223,12 +224,44 @@
         if (err.code == 'failed-precondition') console.warn('Persistencia habilitada solo en una pestaña activa.');
     });
 
+    // Índice O(1) por ID y estado de paginación optimizada
+    const masterMap = new Map();
     let masterData = [];
+    let listaFiltradaGlobal = [];
+    let itemsCargados = 0;
+    const itemsPorPagina = 50;
+
     let sortColumna = '';
     let sortAscendente = true;
     let filtroEstadoActual = 'TODOS';
     let filtroOperarioActual = '';
     let isFirstLoad = true;
+
+    let debounceBusquedaTimer = null;
+    let debounceSnapshotTimer = null;
+    let pendienteReRenderTabla = false;
+    let ultimoHtmlOps = '';
+    let ultimoHtmlFs = '';
+    let operacionEnCurso = false;
+
+    const inputBusquedaEl = document.getElementById('busqueda');
+    if (inputBusquedaEl) {
+        inputBusquedaEl.addEventListener('input', () => {
+            if (filtroOperarioActual && inputBusquedaEl.value.trim() !== filtroOperarioActual) {
+                filtroOperarioActual = '';
+                actualizarResaltadoOperarios();
+            }
+            window.filtrar(false);
+        });
+    }
+
+    function actualizarResaltadoOperarios() {
+        const items = document.querySelectorAll('#operatorStats [data-op]');
+        for (let i = 0; i < items.length; i++) {
+            const el = items[i];
+            el.style.background = (el.getAttribute('data-op') === filtroOperarioActual) ? '#e7f3ff' : 'transparent';
+        }
+    }
 
     window.eliminarFueraStock = async (id) => {
         if (confirm(`¿Seguro que deseas ELIMINAR definitivamente el registro Fuera de Stock ${id}?`)) {
@@ -258,7 +291,7 @@
                 if (c.id !== `card-${filtroEstadoActual}`) c.style.opacity = '0.45';
             });
         }
-        window.filtrar();
+        window.filtrar(true);
     };
 
     window.setFiltroOperario = (op) => {
@@ -270,18 +303,28 @@
             filtroOperarioActual = op;
             inputBusqueda.value = op;
         }
-        window.filtrar();
+        actualizarResaltadoOperarios();
+        window.filtrar(true);
     };
 
     document.getElementById('uploadExcel').addEventListener('change', async (e) => {
         const file = e.target.files[0];
-        if (!file) return;
+        if (!file || operacionEnCurso) return;
+
+        operacionEnCurso = true;
+        const btnUpload = document.querySelector('.btn-upload');
+        const originalText = btnUpload ? btnUpload.innerHTML : '';
+        if (btnUpload) {
+            btnUpload.innerHTML = "⏳ CARGANDO...";
+            btnUpload.disabled = true;
+            btnUpload.style.opacity = "0.7";
+        }
 
         const status = document.getElementById('loadingStatus');
-        const reader = new FileReader();
 
-        reader.onload = async (ev) => {
-            const data = new Uint8Array(ev.target.result);
+        try {
+            const buffer = await file.arrayBuffer();
+            const data = new Uint8Array(buffer);
             const workbook = XLSX.read(data, { type: 'array' });
             const sheetName = workbook.SheetNames[0];
             const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1 });
@@ -289,9 +332,9 @@
             let headerRowIndex = -1;
             let skuCol = -1, metaCol = -1;
             
-            for(let i=0; i<rows.length; i++) {
+            for(let i = 0; i < rows.length; i++) {
                 if(rows[i] && rows[i].length > 0) {
-                    for(let j=0; j<rows[i].length; j++) {
+                    for(let j = 0; j < rows[i].length; j++) {
                         const cellStr = String(rows[i][j] || "").toLowerCase();
                         if(cellStr.includes("variante")) skuCol = j;
                         if(cellStr.includes("physical quantity")) metaCol = j;
@@ -305,7 +348,6 @@
 
             if(headerRowIndex === -1) {
                 alert("❌ Error: No se encontraron las columnas que contengan 'Variante' y/o 'Physical Quantity' en el Excel.");
-                document.getElementById('uploadExcel').value = "";
                 return;
             }
 
@@ -353,10 +395,20 @@
             }
             if (count > 0) await batch.commit();
             status.innerText = `✅ Base cargada: ${totalCargados} registros.`;
+            setTimeout(() => { if (status.innerText.startsWith('✅')) status.innerText = ""; }, 5000);
+        } catch (err) {
+            console.error(err);
+            status.innerText = "";
+            alert("❌ Ocurrió un error al procesar o subir el archivo Excel.");
+        } finally {
+            operacionEnCurso = false;
             document.getElementById('uploadExcel').value = "";
-            setTimeout(() => status.innerText = "", 5000);
-        };
-        reader.readAsArrayBuffer(file);
+            if (btnUpload) {
+                btnUpload.innerHTML = originalText;
+                btnUpload.disabled = false;
+                btnUpload.style.opacity = "1";
+            }
+        }
     });
 
     function generarCeldasFila(rowData) {
@@ -367,9 +419,81 @@
             <td><b>${rowData.id}</b></td>
             <td>${rowData.m} / <b>${rowData.a}</b></td>
             <td style="color:${rowData.color}; font-weight:bold;">${rowData.est}</td>
-            <td><span style="background:#e7f3ff; color:#1a73e8; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:bold;">${rowData.ops && rowData.ops.length ? rowData.ops.slice(-1) : '--'}</span></td>
+            <td><span style="background:#e7f3ff; color:#1a73e8; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:bold;">${rowData.lastOp || '--'}</span></td>
             <td style="text-align:center;">${btnAccion}</td>
         `;
+    }
+
+    function actualizarMetricasYListas() {
+        masterData = Array.from(masterMap.values());
+
+        let cOK = 0, cGap = 0, cOver = 0, skusLect = 0, opsMap = {};
+        let fsData = [];
+
+        for (let i = 0; i < masterData.length; i++) {
+            const r = masterData[i];
+            if (r.a > 0) {
+                skusLect++;
+                if (r.a === r.m) cOK++;
+                else if (r.a < r.m) cGap++;
+                else cOver++;
+            }
+
+            if (r.fs) {
+                fsData.push(r);
+            }
+
+            if (r.ops) {
+                for (let j = 0; j < r.ops.length; j++) {
+                    const o = r.ops[j];
+                    opsMap[o] = (opsMap[o] || 0) + 1;
+                }
+            }
+        }
+
+        const total = masterData.length;
+        document.getElementById('stat-total').innerText = total;
+        document.getElementById('stat-ok').innerText = cOK;
+        document.getElementById('stat-gap').innerText = cGap;
+        document.getElementById('stat-over').innerText = cOver;
+
+        const perc = total > 0 ? Math.round((skusLect / total) * 100) : 0;
+        document.getElementById('bar-fill').style.width = perc + "%";
+        document.getElementById('bar-fill').innerText = perc + "%";
+        document.getElementById('skus-restantes').innerText = total - skusLect;
+
+        const htmlOps = Object.entries(opsMap)
+            .sort((a, b) => b[1] - a[1])
+            .map(([n, c]) => `<div data-op="${n}" onclick="setFiltroOperario('${n}')" title="Filtrar lecturas de ${n}" style="display:flex; justify-content:space-between; padding:10px; border-bottom:1px solid #f1f1f1; font-size:14px; cursor:pointer; background:${filtroOperarioActual === n ? '#e7f3ff' : 'transparent'}; border-radius:6px;"><span>👤 ${n}</span><b>${c} Items</b></div>`)
+            .join('');
+
+        if (htmlOps !== ultimoHtmlOps) {
+            ultimoHtmlOps = htmlOps;
+            document.getElementById('operatorStats').innerHTML = htmlOps;
+        }
+
+        const htmlFs = fsData.length > 0
+            ? fsData.map(r => 
+                `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px; border-bottom:1px solid #f1f1f1;">
+                    <b>${r.id}</b> 
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="background:#ff9800; color:white; padding:3px 10px; border-radius:12px; font-weight:bold; font-size: 0.85em;">+${r.a}</span>
+                        <button class="btn-del-item" onclick="eliminarFueraStock('${r.id}')" title="Eliminar definitivamente de Fuera de Stock">🗑️</button>
+                    </div>
+                </div>`
+            ).join('')
+            : `<div style="color:#666; font-style:italic; padding:10px;">No hay registros fuera de stock.</div>`;
+
+        if (htmlFs !== ultimoHtmlFs) {
+            ultimoHtmlFs = htmlFs;
+            document.getElementById('fsList').innerHTML = htmlFs;
+        }
+
+        if (pendienteReRenderTabla || isFirstLoad) {
+            pendienteReRenderTabla = false;
+            isFirstLoad = false;
+            ejecutarFiltroAhora();
+        }
     }
 
     onSnapshot(collection(db, "pedidos"), (snap) => {
@@ -387,20 +511,28 @@
                 else { est = "SOBRANTE"; color = "#dc3545"; }
             }
 
-            const rowData = { id: id, ...d, est, color };
+            const opsArr = Array.isArray(d.ops) ? d.ops : [];
+            const lastOp = opsArr.length ? opsArr[opsArr.length - 1] : '';
+            const rowData = {
+                id: id,
+                ...d,
+                est,
+                color,
+                lastOp,
+                lastOpLower: lastOp.toLowerCase(),
+                searchKey: `${id} ${opsArr.join(' ')}`.toLowerCase()
+            };
 
             if (change.type === "added") {
-                masterData.push(rowData);
+                masterMap.set(id, rowData);
                 hasStructuralChanges = true;
             }
             if (change.type === "removed") {
-                const idx = masterData.findIndex(x => x.id === id);
-                if (idx !== -1) masterData.splice(idx, 1);
+                masterMap.delete(id);
                 hasStructuralChanges = true;
             }
             if (change.type === "modified") {
-                const idx = masterData.findIndex(x => x.id === id);
-                if (idx !== -1) masterData[idx] = rowData;
+                masterMap.set(id, rowData);
 
                 if (filtroEstadoActual !== 'TODOS') {
                     hasStructuralChanges = true;
@@ -416,94 +548,82 @@
             }
         });
 
-        let cOK = 0, cGap = 0, cOver = 0, skusLect = 0, opsMap = {};
-        let fsData = []; 
-
-        masterData.forEach(r => {
-            if (r.a > 0) {
-                skusLect++;
-                if (r.a === r.m) cOK++;
-                else if (r.a < r.m) cGap++;
-                else cOver++;
-            }
-            
-            if (r.fs) {
-                fsData.push(r);
-            }
-
-            if (r.ops) r.ops.forEach(o => opsMap[o] = (opsMap[o] || 0) + 1);
-        });
-
-        document.getElementById('stat-total').innerText = masterData.length;
-        document.getElementById('stat-ok').innerText = cOK;
-        document.getElementById('stat-gap').innerText = cGap;
-        document.getElementById('stat-over').innerText = cOver;
-
-        const perc = masterData.length > 0 ? Math.round((skusLect / masterData.length) * 100) : 0;
-        document.getElementById('bar-fill').style.width = perc + "%";
-        document.getElementById('bar-fill').innerText = perc + "%";
-        document.getElementById('skus-restantes').innerText = masterData.length - skusLect;
-
-        document.getElementById('operatorStats').innerHTML = Object.entries(opsMap)
-            .sort((a, b) => b[1] - a[1])
-            .map(([n, c]) => `<div onclick="setFiltroOperario('${n}')" title="Filtrar lecturas de ${n}" style="display:flex; justify-content:space-between; padding:10px; border-bottom:1px solid #f1f1f1; font-size:14px; cursor:pointer; background:${filtroOperarioActual === n ? '#e7f3ff' : 'transparent'}; border-radius:6px;"><span>👤 ${n}</span><b>${c} Items</b></div>`)
-            .join('');
-
-        if (fsData.length > 0) {
-            document.getElementById('fsList').innerHTML = fsData.map(r => 
-                `<div style="display:flex; justify-content:space-between; align-items:center; padding:8px; border-bottom:1px solid #f1f1f1;">
-                    <b>${r.id}</b> 
-                    <div style="display:flex; align-items:center; gap:8px;">
-                        <span style="background:#ff9800; color:white; padding:3px 10px; border-radius:12px; font-weight:bold; font-size: 0.85em;">+${r.a}</span>
-                        <button class="btn-del-item" onclick="eliminarFueraStock('${r.id}')" title="Eliminar definitivamente de Fuera de Stock">🗑️</button>
-                    </div>
-                </div>`
-            ).join('');
-        } else {
-            document.getElementById('fsList').innerHTML = `<div style="color:#666; font-style:italic; padding:10px;">No hay registros fuera de stock.</div>`;
-        }
-
         if (hasStructuralChanges || isFirstLoad) {
-            window.filtrar();
-            isFirstLoad = false;
+            pendienteReRenderTabla = true;
         }
+
+        clearTimeout(debounceSnapshotTimer);
+        debounceSnapshotTimer = setTimeout(actualizarMetricasYListas, 150);
     });
 
-    function render(data) {
-        document.getElementById('liveTable').innerHTML = data.map(r => `
+    // Renderizado paginado con DocumentFragment (evita bloquear el hilo principal)
+    function renderizarSiguientePagina() {
+        const chunk = listaFiltradaGlobal.slice(itemsCargados, itemsCargados + itemsPorPagina);
+        if (chunk.length === 0) return;
+
+        const html = chunk.map(r => `
             <tr id="row-${r.id}">
                 ${generarCeldasFila(r)}
             </tr>`).join('');
+
+        const fragment = document.createDocumentFragment();
+        const tempTbody = document.createElement('tbody');
+        tempTbody.innerHTML = html;
+        while (tempTbody.firstChild) {
+            fragment.appendChild(tempTbody.firstChild);
+        }
+        document.getElementById('liveTable').appendChild(fragment);
+        itemsCargados += chunk.length;
     }
 
-    window.filtrar = () => {
-        const v = document.getElementById('busqueda').value.toLowerCase();
-        let datosFiltrados = masterData.filter(d => {
-            const opsTexto = d.ops && d.ops.length ? d.ops.join(' ').toLowerCase() : '';
-            const cumpleTexto = d.id.toLowerCase().includes(v) || opsTexto.includes(v);
+    // Observer para Infinite Scroll en .scroll-area
+    setTimeout(() => {
+        const scrollContainer = document.querySelector('.scroll-area');
+        const sentinel = document.getElementById('sentinelaDanados');
+        if (scrollContainer && sentinel) {
+            const observer = new IntersectionObserver((entries) => {
+                if (entries[0].isIntersecting) {
+                    renderizarSiguientePagina();
+                }
+            }, { root: scrollContainer, rootMargin: '100px' });
+            observer.observe(sentinel);
+        }
+    }, 200);
+
+    function ejecutarFiltroAhora() {
+        const v = document.getElementById('busqueda').value.trim().toLowerCase();
+        listaFiltradaGlobal = masterData.filter(d => {
             const cumpleEstado = filtroEstadoActual === 'TODOS' || d.est === filtroEstadoActual;
-            return cumpleTexto && cumpleEstado;
+            if (!cumpleEstado) return false;
+            return !v || d.searchKey.includes(v);
         });
 
         if (sortColumna) {
-            datosFiltrados.sort((a, b) => {
+            listaFiltradaGlobal.sort((a, b) => {
                 if (sortColumna === 'a') {
                     return sortAscendente ? (a.a - b.a) : (b.a - a.a);
                 }
-                let valA = a[sortColumna] || '';
-                let valB = b[sortColumna] || '';
-                
-                if (sortColumna === 'ops') {
-                    valA = a.ops && a.ops.length ? a.ops[a.ops.length-1].toLowerCase() : '';
-                    valB = b.ops && b.ops.length ? b.ops[b.ops.length-1].toLowerCase() : '';
-                }
+                let valA = sortColumna === 'ops' ? a.lastOpLower : (a[sortColumna] || '');
+                let valB = sortColumna === 'ops' ? b.lastOpLower : (b[sortColumna] || '');
 
                 if (valA < valB) return sortAscendente ? -1 : 1;
                 if (valA > valB) return sortAscendente ? 1 : -1;
                 return 0;
             });
         }
-        render(datosFiltrados);
+
+        itemsCargados = 0;
+        document.getElementById('liveTable').innerHTML = '';
+        renderizarSiguientePagina();
+    }
+
+    window.filtrar = (inmediato = false) => {
+        clearTimeout(debounceBusquedaTimer);
+        if (inmediato === true) {
+            ejecutarFiltroAhora();
+        } else {
+            debounceBusquedaTimer = setTimeout(ejecutarFiltroAhora, 200);
+        }
     };
 
     window.ordenar = (criterio) => {
@@ -513,70 +633,104 @@
             sortColumna = criterio;
             sortAscendente = true; 
         }
-        window.filtrar(); 
+        window.filtrar(true); 
     };
 
     document.getElementById('btnLimpiar').onclick = async () => {
+        if (operacionEnCurso) return;
         if (confirm("⚠️ ¿DESEAS REINICIAR TODOS LOS CONTEOS?")) {
+            operacionEnCurso = true;
+            const btnLimpiar = document.getElementById('btnLimpiar');
+            const originalText = btnLimpiar.innerHTML;
+            btnLimpiar.innerHTML = "⏳ REINICIANDO...";
+            btnLimpiar.disabled = true;
+            btnLimpiar.style.opacity = "0.7";
+
             const status = document.getElementById('loadingStatus');
             status.innerText = "⏳ Reiniciando conteos...";
-            let batch = writeBatch(db);
-            let count = 0;
 
-            for (const item of masterData) {
-                const refDoc = doc(db, "pedidos", item.id);
-                if (item.fs === true) {
-                    batch.delete(refDoc);
-                    count++;
-                } else if (item.a > 0 || (item.ops && item.ops.length > 0)) {
-                    batch.update(refDoc, { a: 0, ops: [] });
-                    count++;
+            try {
+                let batch = writeBatch(db);
+                let count = 0;
+
+                for (const item of masterData) {
+                    const refDoc = doc(db, "pedidos", item.id);
+                    if (item.fs === true) {
+                        batch.delete(refDoc);
+                        count++;
+                    } else if (item.a > 0 || (item.ops && item.ops.length > 0)) {
+                        batch.update(refDoc, { a: 0, ops: [] });
+                        count++;
+                    }
+                    if (count >= 450) {
+                        await batch.commit();
+                        batch = writeBatch(db);
+                        count = 0;
+                    }
                 }
-                if (count >= 450) {
-                    await batch.commit();
-                    batch = writeBatch(db);
-                    count = 0;
-                }
+                if (count > 0) await batch.commit();
+                status.innerText = "✅ Sistema reiniciado.";
+                setTimeout(() => { if (status.innerText.startsWith('✅')) status.innerText = ""; }, 3000);
+            } catch (err) {
+                console.error(err);
+                status.innerText = "";
+                alert("❌ Error al reiniciar el sistema. Verifica tu conexión.");
+            } finally {
+                operacionEnCurso = false;
+                btnLimpiar.innerHTML = originalText;
+                btnLimpiar.disabled = false;
+                btnLimpiar.style.opacity = "1";
             }
-            if (count > 0) await batch.commit();
-            status.innerText = "✅ Sistema reiniciado.";
-            setTimeout(() => status.innerText = "", 3000);
         }
     };
 
     document.getElementById('btnReporte').onclick = async () => {
-        let detalle = [["CÓDIGO", "SISTEMA", "ENCONTRADOS", "DIFERENCIA", "ESTADO", "OPERARIOS"]];
-        let resumen = [
-            ["RESUMEN INVENTARIO", ""], 
-            ["Fecha", new Date().toLocaleString()], 
-            [""], 
-            ["CATEGORÍA", "CANT"], 
-            ["Total SKU", 0], 
-            ["Cuadrado", 0], 
-            ["Faltante", 0], 
-            ["Sobrante", 0], 
-            ["No Encontrado", 0],
-            ["Fuera de Stock", 0] 
-        ];
+        const btn = document.getElementById('btnReporte');
+        const originalText = btn.innerHTML;
+        btn.innerHTML = "⏳ PROCESANDO...";
+        btn.disabled = true;
+        btn.style.opacity = "0.7";
 
-        masterData.forEach(r => {
-            const dif = r.a - r.m;
-            let est = "";
-            resumen[4][1]++; 
+        await new Promise(r => setTimeout(r, 40));
 
-            if (r.fs) { est = "FUERA DE STOCK"; resumen[9][1]++; }
-            else if (r.a === 0) { est = "NO ENCONTRADO"; resumen[8][1]++; }
-            else if (r.a < r.m) { est = "FALTANTE"; resumen[6][1]++; }
-            else if (r.a === r.m) { est = "CUADRADO"; resumen[5][1]++; }
-            else { est = "SOBRANTE"; resumen[7][1]++; }
+        try {
+            let detalle = [["CÓDIGO", "SISTEMA", "ENCONTRADOS", "DIFERENCIA", "ESTADO", "OPERARIOS"]];
+            let resumen = [
+                ["RESUMEN INVENTARIO", ""], 
+                ["Fecha", new Date().toLocaleString()], 
+                [""], 
+                ["CATEGORÍA", "CANT"], 
+                ["Total SKU", 0], 
+                ["Cuadrado", 0], 
+                ["Faltante", 0], 
+                ["Sobrante", 0], 
+                ["No Encontrado", 0],
+                ["Fuera de Stock", 0] 
+            ];
 
-            detalle.push([r.id, r.m, r.a, dif, est, r.ops ? r.ops.join(", ") : ""]);
-        });
+            masterData.forEach(r => {
+                const dif = r.a - r.m;
+                let est = "";
+                resumen[4][1]++; 
 
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), "Detalle");
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Resumen");
-        XLSX.writeFile(wb, "Reporte_Dañados.xlsx");
+                if (r.fs) { est = "FUERA DE STOCK"; resumen[9][1]++; }
+                else if (r.a === 0) { est = "NO ENCONTRADO"; resumen[8][1]++; }
+                else if (r.a < r.m) { est = "FALTANTE"; resumen[6][1]++; }
+                else if (r.a === r.m) { est = "CUADRADO"; resumen[5][1]++; }
+                else { est = "SOBRANTE"; resumen[7][1]++; }
+
+                detalle.push([r.id, r.m, r.a, dif, est, r.ops ? r.ops.join(", ") : ""]);
+            });
+
+            const wb = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(detalle), "Detalle");
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(resumen), "Resumen");
+            XLSX.writeFile(wb, "Reporte_Dañados.xlsx");
+        } finally {
+            btn.innerHTML = originalText;
+            btn.disabled = false;
+            btn.style.opacity = "1";
+        }
     };
 </script>
 </body>
