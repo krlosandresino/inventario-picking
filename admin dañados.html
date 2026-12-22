@@ -95,6 +95,38 @@
         .btn-del-item { background: none; border: none; cursor: pointer; font-size: 1rem; padding: 2px 6px; transition: transform 0.15s ease; }
         .btn-del-item:hover { transform: scale(1.2); }
 
+        /* --- ESTILOS MODAL OCULTO CTRL + U --- */
+        .gest-modal-overlay {
+            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.55);
+            z-index: 2500; align-items: center; justify-content: center;
+            backdrop-filter: blur(3px); padding: 12px;
+        }
+        .gest-modal-card {
+            background: white; padding: 24px; border-radius: 15px;
+            width: 490px; max-width: 96%; max-height: 90vh; overflow-y: auto;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+        }
+        .gest-tabs { display: flex; gap: 8px; margin-bottom: 14px; background: #f1f5f9; padding: 4px; border-radius: 10px; }
+        .gest-tab-btn {
+            flex: 1; border: none; background: transparent; padding: 9px 10px;
+            border-radius: 8px; font-family: inherit; font-size: 0.85rem;
+            font-weight: 700; color: #64748b; cursor: pointer; transition: all 0.2s ease;
+        }
+        .gest-tab-active { background: white; color: #1a73e8; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+        .gest-input {
+            width: 100%; padding: 10px 12px; margin-bottom: 10px;
+            border: 1px solid #d1d5db; border-radius: 8px; font-family: inherit;
+            font-size: 0.9rem; outline: none; transition: border-color 0.2s;
+            user-select: text; -webkit-user-select: text;
+        }
+        .gest-input:focus { border-color: #1a73e8; }
+        .gest-btn {
+            background: #1a73e8; color: white; border: none; padding: 11px 16px;
+            border-radius: 8px; font-weight: bold; cursor: pointer; font-size: 0.85rem;
+            transition: transform 0.1s ease, opacity 0.2s ease;
+        }
+        .gest-btn:active { transform: scale(0.97); }
+
         @media (max-width: 900px) { .main-content { grid-template-columns: 1fr; } }
         @media (max-width: 600px) {
             .nav { flex-direction: column; text-align: center; gap: 15px; }
@@ -103,7 +135,11 @@
             .grid-stats { grid-template-columns: repeat(2, 1fr); }
             .container { padding: 10px; }
             .panel { padding: 15px; }
-            .login-card h2 { white-space: normal; } 
+            .login-card h2 { white-space: normal; }
+            .gest-modal-card { padding: 16px; }
+        }
+        @media (max-width: 440px) {
+            .gest-grid-2 { grid-template-columns: 1fr !important; gap: 0 !important; }
         }
     </style>
 </head>
@@ -178,13 +214,99 @@
     </div>
 </div>
 
+<!-- MODAL OCULTO: GESTIÓN MANUAL DE CÓDIGOS Y STOCK (CTRL + U) -->
+<div id="modalGestionCodigo" class="gest-modal-overlay">
+    <div class="gest-modal-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <h2 style="margin:0; color:#1a73e8; font-size:1.2rem;">⚙️ Gestión Manual de Código</h2>
+            <button onclick="cerrarModalGestionCodigo()" style="background:none; border:none; font-size:1.5rem; cursor:pointer; color:#888; line-height:1;">&times;</button>
+        </div>
+
+        <div class="gest-tabs">
+            <button id="tabBtnIndividual" class="gest-tab-btn gest-tab-active" onclick="cambiarTabGestion('individual')">1️⃣ Individual</button>
+            <button id="tabBtnLote" class="gest-tab-btn" onclick="cambiarTabGestion('lote')">📋 En Lote (Masivo)</button>
+        </div>
+
+        <!-- PANEL 1: INDIVIDUAL -->
+        <div id="panelGestIndividual">
+            <div id="gestEstado" style="display:none; padding:10px 12px; border-radius:8px; margin-bottom:12px; font-size:0.82rem; line-height:1.4;"></div>
+
+            <label style="display:block; font-size:0.8rem; font-weight:bold; color:#555; margin-bottom:4px;">Código (SKU):</label>
+            <input type="text" id="gestCod" class="gest-input" placeholder="Ej: 38546" autocomplete="off" oninput="buscarCodigoEnModalGestion()">
+
+            <div class="gest-grid-2" style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+                <div>
+                    <label style="display:block; font-size:0.8rem; font-weight:bold; color:#555; margin-bottom:4px;">Stock (Sistema):</label>
+                    <input type="number" id="gestStock" class="gest-input" placeholder="Ej: 10" min="0" step="any">
+                </div>
+                <div>
+                    <label style="display:block; font-size:0.8rem; font-weight:bold; color:#555; margin-bottom:4px;">Sumar Escaneados:</label>
+                    <input type="number" id="gestCant" class="gest-input" placeholder="Opcional" min="0" step="any">
+                </div>
+            </div>
+
+            <label style="display:block; font-size:0.8rem; font-weight:bold; color:#555; margin-bottom:4px;">Operador (solo si sumas escaneados):</label>
+            <input type="text" id="gestOp" class="gest-input" style="text-transform:uppercase;" value="ADMIN" autocomplete="off" oninput="this.value = this.value.toUpperCase()">
+
+            <div style="display:flex; gap:10px; margin-top:6px;">
+                <button id="btnGuardarGestion" class="gest-btn" style="flex:1; background:#28a745;" onclick="guardarGestionCodigo()">💾 GUARDAR EN BASE</button>
+                <button class="gest-btn" style="background:#6c757d;" onclick="cerrarModalGestionCodigo()">Cerrar</button>
+            </div>
+        </div>
+
+        <!-- PANEL 2: EN LOTE (PEGAR EXCEL O SUBIR .XLSX) -->
+        <div id="panelGestLote" style="display:none;">
+            <div style="background:#f8fafc; border:1px dashed #cbd5e1; border-radius:8px; padding:10px 12px; font-size:0.78rem; color:#475569; margin-bottom:10px; line-height:1.45;">
+                Pega directo desde Excel (o carga un <b>.xlsx</b>) en este orden de columnas:<br>
+                <b>Código &nbsp;|&nbsp; Stock (Sistema)</b> &nbsp;<span style="color:#64748b;">(Opcional: &nbsp;|&nbsp; Sumar Escaneados)</span><br>
+                <small style="color:#0f766e;">✓ Los códigos existentes actualizan solo el Stock (Sistema) sin alterar los conteos ya escaneados.</small>
+            </div>
+
+            <div style="display:flex; gap:8px; align-items:center; margin-bottom:10px;">
+                <input type="file" id="inputExcelLote" accept=".xlsx, .xls" style="display:none;" onchange="cargarExcelEnLote(event)">
+                <button class="gest-btn" style="padding:9px 12px; font-size:0.78rem; flex-shrink:0;" onclick="document.getElementById('inputExcelLote').click()">📂 CARGAR DESDE EXCEL</button>
+                <input type="text" id="gestLoteOp" class="gest-input" style="margin:0; padding:8px 10px; font-size:0.82rem; text-transform:uppercase;" value="ADMIN" placeholder="Operador (si suma)" autocomplete="off" oninput="this.value = this.value.toUpperCase()" title="Operador para filas que sumen cantidad escaneada">
+            </div>
+
+            <textarea id="gestLoteTexto" placeholder="Ejemplo pegado desde Excel:&#10;38546&#9;25&#10;41209&#9;12&#9;2" oninput="analizarLoteGestion()" style="width:100%; height:155px; padding:10px; border:1px solid #cbd5e1; border-radius:10px; font-family:monospace; font-size:0.84rem; resize:vertical; box-sizing:border-box; outline:none; margin-bottom:10px; user-select:text; -webkit-user-select:text;"></textarea>
+
+            <div id="gestLoteResumen" style="display:none; padding:9px 12px; border-radius:8px; margin-bottom:10px; font-size:0.8rem; line-height:1.4;"></div>
+
+            <div style="display:flex; gap:10px; margin-top:5px;">
+                <button id="btnGuardarLote" class="gest-btn" style="flex:1; background:#28a745;" onclick="guardarLoteGestion()">💾 APLICAR LOTE EN BASE</button>
+                <button class="gest-btn" style="background:#6c757d;" onclick="cerrarModalGestionCodigo()">Cerrar</button>
+            </div>
+        </div>
+    </div>
+</div>
+
 <script>
     document.addEventListener('contextmenu', event => {
-        if (!event.target.closest('#liveTable') && !event.target.closest('#fsList')) {
+        if (!event.target.closest('#liveTable') && !event.target.closest('#fsList') && !event.target.closest('#modalGestionCodigo')) {
             event.preventDefault();
         }
     });
-    document.onkeydown = function(e) { if(e.keyCode == 123 || (e.ctrlKey && e.shiftKey && (e.keyCode == 'I'.charCodeAt(0) || e.keyCode == 'J'.charCodeAt(0))) || (e.ctrlKey && e.keyCode == 'U'.charCodeAt(0))) return false; };
+
+    document.addEventListener('keydown', function(e) {
+        if (e.keyCode === 123 || (e.ctrlKey && e.shiftKey && (e.keyCode === 73 || e.keyCode === 74))) {
+            e.preventDefault();
+            return false;
+        }
+        if (e.ctrlKey && (e.keyCode === 85 || e.key.toLowerCase() === 'u')) {
+            e.preventDefault();
+            const loginOv = document.getElementById('loginOverlay');
+            if (loginOv && loginOv.style.display === 'none' && typeof window.abrirModalGestionCodigo === 'function') {
+                window.abrirModalGestionCodigo();
+            }
+            return false;
+        }
+        if (e.key === 'Escape') {
+            const modalGest = document.getElementById('modalGestionCodigo');
+            if (modalGest && modalGest.style.display === 'flex' && typeof window.cerrarModalGestionCodigo === 'function') {
+                window.cerrarModalGestionCodigo();
+            }
+        }
+    });
 
     function validarAcceso() {
         const u = document.getElementById('userInput').value.toLowerCase();
@@ -199,6 +321,10 @@
     document.getElementById('userInput').addEventListener('keypress', (e) => { if (e.key === 'Enter') document.getElementById('passInput').focus(); });
     document.getElementById('passInput').addEventListener('keypress', (e) => { if (e.key === 'Enter') validarAcceso(); });
 
+    document.getElementById('gestCod').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('gestStock').focus(); } });
+    document.getElementById('gestStock').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('gestCant').focus(); } });
+    document.getElementById('gestCant').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); window.guardarGestionCodigo(); } });
+
     setInterval(() => {
         document.getElementById('reloj').innerText = new Date().toLocaleTimeString();
     }, 1000);
@@ -206,7 +332,7 @@
 
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-    import { getFirestore, collection, onSnapshot, getDocs, doc, setDoc, updateDoc, deleteDoc, writeBatch, enableIndexedDbPersistence } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+    import { getFirestore, collection, onSnapshot, getDocs, doc, setDoc, updateDoc, deleteDoc, writeBatch, enableIndexedDbPersistence, increment, arrayUnion, deleteField } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
 
     const firebaseConfig = { 
         apiKey: "AIzaSyDOPmWV9pKa0NZCh6BZb46fea8QigvN8vI", 
@@ -226,6 +352,7 @@
 
     // Índice O(1) por ID y estado de paginación optimizada
     const masterMap = new Map();
+    const masterUpperMap = new Map();
     let masterData = [];
     let listaFiltradaGlobal = [];
     let itemsCargados = 0;
@@ -239,10 +366,18 @@
 
     let debounceBusquedaTimer = null;
     let debounceSnapshotTimer = null;
+    let loteDebounceTimer = null;
     let pendienteReRenderTabla = false;
     let ultimoHtmlOps = '';
     let ultimoHtmlFs = '';
     let operacionEnCurso = false;
+
+    function buscarIdRealEnBase(cod) {
+        const limpio = String(cod || '').trim();
+        if (!limpio) return null;
+        if (masterMap.has(limpio)) return limpio;
+        return masterUpperMap.get(limpio.toUpperCase()) || null;
+    }
 
     const inputBusquedaEl = document.getElementById('busqueda');
     if (inputBusquedaEl) {
@@ -502,6 +637,7 @@
         snap.docChanges().forEach(change => {
             const d = change.doc.data();
             const id = change.doc.id;
+            const idUpper = id.trim().toUpperCase();
             let est = "PENDIENTE", color = "#999";
 
             if (d.a > 0) {
@@ -525,14 +661,17 @@
 
             if (change.type === "added") {
                 masterMap.set(id, rowData);
+                masterUpperMap.set(idUpper, id);
                 hasStructuralChanges = true;
             }
             if (change.type === "removed") {
                 masterMap.delete(id);
+                masterUpperMap.delete(idUpper);
                 hasStructuralChanges = true;
             }
             if (change.type === "modified") {
                 masterMap.set(id, rowData);
+                masterUpperMap.set(idUpper, id);
 
                 if (filtroEstadoActual !== 'TODOS') {
                     hasStructuralChanges = true;
@@ -634,6 +773,460 @@
             sortAscendente = true; 
         }
         window.filtrar(true); 
+    };
+
+    // --- GESTIÓN OCULTA DE CÓDIGOS Y STOCK (CTRL + U): INDIVIDUAL Y EN LOTE ---
+    window.cambiarTabGestion = (modo) => {
+        const pInd = document.getElementById('panelGestIndividual');
+        const pLot = document.getElementById('panelGestLote');
+        const bInd = document.getElementById('tabBtnIndividual');
+        const bLot = document.getElementById('tabBtnLote');
+
+        if (modo === 'lote') {
+            pInd.style.display = 'none';
+            pLot.style.display = 'block';
+            bInd.classList.remove('gest-tab-active');
+            bLot.classList.add('gest-tab-active');
+            setTimeout(() => document.getElementById('gestLoteTexto').focus(), 60);
+        } else {
+            pLot.style.display = 'none';
+            pInd.style.display = 'block';
+            bLot.classList.remove('gest-tab-active');
+            bInd.classList.add('gest-tab-active');
+            setTimeout(() => document.getElementById('gestCod').focus(), 60);
+        }
+    };
+
+    window.abrirModalGestionCodigo = () => {
+        document.getElementById('gestCod').value = '';
+        document.getElementById('gestStock').value = '';
+        document.getElementById('gestCant').value = '';
+        document.getElementById('gestOp').value = 'ADMIN';
+        document.getElementById('gestCant').placeholder = 'Opcional';
+        const estadoBox = document.getElementById('gestEstado');
+        estadoBox.style.display = 'none';
+        estadoBox.innerHTML = '';
+
+        document.getElementById('gestLoteTexto').value = '';
+        document.getElementById('gestLoteOp').value = 'ADMIN';
+        document.getElementById('gestLoteResumen').style.display = 'none';
+        document.getElementById('gestLoteResumen').innerHTML = '';
+        document.getElementById('inputExcelLote').value = '';
+
+        window.cambiarTabGestion('individual');
+        document.getElementById('modalGestionCodigo').style.display = 'flex';
+    };
+
+    window.cerrarModalGestionCodigo = () => {
+        document.getElementById('modalGestionCodigo').style.display = 'none';
+    };
+
+    window.buscarCodigoEnModalGestion = () => {
+        const cod = document.getElementById('gestCod').value.trim();
+        const estadoBox = document.getElementById('gestEstado');
+        const inputStock = document.getElementById('gestStock');
+        const inputCant = document.getElementById('gestCant');
+        const inputOp = document.getElementById('gestOp');
+
+        if (!cod) {
+            estadoBox.style.display = 'none';
+            inputStock.value = '';
+            inputCant.value = '';
+            inputOp.value = 'ADMIN';
+            inputCant.placeholder = 'Opcional';
+            return;
+        }
+
+        const idReal = buscarIdRealEnBase(cod);
+        const item = idReal ? masterMap.get(idReal) : null;
+
+        if (item) {
+            const opsTexto = (item.ops && item.ops.length > 0) ? ` (${item.ops.join(', ')})` : '';
+            const contadoActual = item.a || 0;
+
+            if (item.fs) {
+                estadoBox.style.display = 'block';
+                estadoBox.style.background = '#fff8eb';
+                estadoBox.style.border = '1px solid #fde68a';
+                estadoBox.style.color = '#92400e';
+                estadoBox.innerHTML = `<b>🚩 Código en Fuera de Stock (pasará a base oficial)</b><br>Escaneado actual: <b>${contadoActual}</b>${opsTexto}<br><small style="color:#475569;">Al guardar el Stock (Sistema), se conservarán las ${contadoActual} unds escaneadas.</small>`;
+            } else {
+                estadoBox.style.display = 'block';
+                estadoBox.style.background = '#e6f9f7';
+                estadoBox.style.border = '1px solid #99f6e4';
+                estadoBox.style.color = '#0f766e';
+                estadoBox.innerHTML = `<b>✅ Código ya existe en Base</b><br>Stock (Sistema) actual: <b>${item.m !== undefined ? item.m : 0}</b> | Escaneado operarios: <b>${contadoActual}</b>${opsTexto}<br><small style="color:#475569;">Deja "Sumar Escaneados" vacío para modificar solo el Stock sin alterar lo contado.</small>`;
+            }
+
+            inputStock.value = item.m !== undefined ? item.m : 0;
+            inputCant.value = '';
+            inputCant.placeholder = `Vacío = conservar (${contadoActual})`;
+        } else {
+            estadoBox.style.display = 'block';
+            estadoBox.style.background = '#eef2ff';
+            estadoBox.style.border = '1px solid #c7d2fe';
+            estadoBox.style.color = '#3730a3';
+            estadoBox.innerHTML = `<b>🆕 Código nuevo</b><br><small>Se incorporará a la base de Dañados y a todos los reportes.</small>`;
+
+            inputStock.value = '';
+            inputCant.value = '';
+            inputOp.value = 'ADMIN';
+            inputCant.placeholder = 'Opcional';
+        }
+    };
+
+    window.guardarGestionCodigo = async () => {
+        if (operacionEnCurso) return;
+
+        const codInput = document.getElementById('gestCod').value.trim();
+        const stockStr = document.getElementById('gestStock').value.trim();
+        const cantStr = document.getElementById('gestCant').value.trim();
+        const op = document.getElementById('gestOp').value.trim().toUpperCase() || 'ADMIN';
+
+        if (!codInput) { alert("Ingrese un código válido."); document.getElementById('gestCod').focus(); return; }
+        if (stockStr === '' || isNaN(parseFloat(stockStr)) || parseFloat(stockStr) < 0) {
+            alert("Ingrese un valor numérico válido para el Stock (Sistema) (puede ser 0).");
+            document.getElementById('gestStock').focus();
+            return;
+        }
+        if (cantStr !== '' && (isNaN(parseFloat(cantStr)) || parseFloat(cantStr) < 0)) {
+            alert("Ingrese una cantidad válida para sumar escaneados.");
+            document.getElementById('gestCant').focus();
+            return;
+        }
+
+        const btn = document.getElementById('btnGuardarGestion');
+        const textoOriginal = btn.innerText;
+        operacionEnCurso = true;
+        btn.innerText = "⏳ GUARDANDO...";
+        btn.disabled = true;
+        btn.style.opacity = "0.7";
+
+        try {
+            const stockNum = parseFloat(stockStr);
+            const cantNum = cantStr !== '' ? parseFloat(cantStr) : null;
+            const idReal = buscarIdRealEnBase(codInput);
+            const itemActual = idReal ? masterMap.get(idReal) : null;
+
+            let mensajeFinal = "";
+
+            if (itemActual) {
+                const payload = { m: stockNum };
+                if (itemActual.fs) {
+                    payload.fs = deleteField();
+                }
+                if (cantNum !== null && cantNum > 0) {
+                    payload.a = increment(cantNum);
+                    payload.ops = arrayUnion(op);
+                }
+
+                await updateDoc(doc(db, "pedidos", idReal), payload);
+
+                if (cantNum !== null && cantNum > 0) {
+                    mensajeFinal = `✅ Stock actualizado a ${stockNum} y se sumó (+${cantNum}) a escaneados para el código ${idReal}.`;
+                } else if (itemActual.fs) {
+                    mensajeFinal = `✅ Código ${idReal} incorporado a base oficial con Stock ${stockNum}, conservando sus ${itemActual.a || 0} unds escaneadas.`;
+                } else {
+                    mensajeFinal = `✅ Stock (Sistema) del código ${idReal} actualizado a ${stockNum} sin alterar los conteos ya escaneados.`;
+                }
+            } else {
+                const cantInicial = (cantNum !== null && cantNum > 0) ? cantNum : 0;
+                const docIdNuevo = codInput.toUpperCase();
+                await setDoc(doc(db, "pedidos", docIdNuevo), {
+                    m: stockNum,
+                    a: cantInicial,
+                    ops: cantInicial > 0 ? [op] : []
+                });
+
+                mensajeFinal = cantInicial > 0
+                    ? `✅ Código ${docIdNuevo} agregado a la base (Stock: ${stockNum} | Escaneado: ${cantInicial}).`
+                    : `✅ Código ${docIdNuevo} agregado a la base (Stock: ${stockNum}).`;
+            }
+
+            alert(mensajeFinal);
+
+            // Limpiar campos y dejar listo para el siguiente ingreso rápido
+            document.getElementById('gestCod').value = '';
+            document.getElementById('gestStock').value = '';
+            document.getElementById('gestCant').value = '';
+            document.getElementById('gestOp').value = 'ADMIN';
+            document.getElementById('gestCant').placeholder = 'Opcional';
+            document.getElementById('gestEstado').style.display = 'none';
+            document.getElementById('gestCod').focus();
+        } catch (err) {
+            console.error(err);
+            alert("❌ Error al guardar los cambios en Firestore. Verifica tu conexión.");
+        } finally {
+            operacionEnCurso = false;
+            btn.innerText = textoOriginal;
+            btn.disabled = false;
+            btn.style.opacity = "1";
+        }
+    };
+
+    // --- LÓGICA DE PARSEO Y GUARDADO EN LOTE (O(N) OPTIMIZADO) ---
+    function parsearLineasLote(textoRaw) {
+        const lineas = textoRaw.split(/\r?\n/);
+        const mapaAgrupado = new Map();
+        let ignoradas = 0;
+
+        for (let i = 0; i < lineas.length; i++) {
+            const linea = lineas[i].trim();
+            if (!linea) continue;
+
+            let partes;
+            if (linea.includes('\t')) {
+                partes = linea.split('\t').map(s => s.trim());
+            } else if (linea.includes(';')) {
+                partes = linea.split(';').map(s => s.trim());
+            } else if (linea.includes(',')) {
+                partes = linea.split(',').map(s => s.trim());
+            } else {
+                partes = linea.split(/\s+/);
+            }
+
+            const codRaw = (partes[0] || '').trim();
+            const stockRaw = (partes[1] !== undefined ? partes[1] : '').trim();
+            const stockNum = parseFloat(stockRaw);
+
+            // Omitir encabezados (ej: "CODIGO   STOCK") o filas sin stock numérico válido
+            if (!codRaw || stockRaw === '' || isNaN(stockNum) || stockNum < 0) {
+                ignoradas++;
+                continue;
+            }
+
+            let cantNum = null;
+            if (partes[2] !== undefined) {
+                const cRaw = partes[2].trim();
+                if (cRaw !== '' && cRaw !== '-') {
+                    const parsedC = parseFloat(cRaw);
+                    if (!isNaN(parsedC) && parsedC >= 0) {
+                        cantNum = parsedC;
+                    }
+                }
+            }
+
+            const keyNorm = codRaw.toUpperCase();
+            if (mapaAgrupado.has(keyNorm)) {
+                const prev = mapaAgrupado.get(keyNorm);
+                prev.stock += stockNum;
+                if (cantNum !== null) {
+                    prev.cant = (prev.cant === null ? 0 : prev.cant) + cantNum;
+                }
+            } else {
+                mapaAgrupado.set(keyNorm, {
+                    cod: codRaw,
+                    stock: stockNum,
+                    cant: cantNum
+                });
+            }
+        }
+
+        return { items: Array.from(mapaAgrupado.values()), ignoradas };
+    }
+
+    window.analizarLoteGestion = () => {
+        clearTimeout(loteDebounceTimer);
+        loteDebounceTimer = setTimeout(() => {
+            const texto = document.getElementById('gestLoteTexto').value;
+            const box = document.getElementById('gestLoteResumen');
+
+            if (!texto.trim()) {
+                box.style.display = 'none';
+                box.innerHTML = '';
+                return;
+            }
+
+            const { items, ignoradas } = parsearLineasLote(texto);
+
+            if (items.length === 0) {
+                box.style.display = 'block';
+                box.style.background = '#ffe5e5';
+                box.style.border = '1px solid #fecaca';
+                box.style.color = '#b91c1c';
+                box.innerHTML = `⚠️ No se detectaron filas válidas. Formato: <b>CÓDIGO [TAB] STOCK</b> (opcional: Sumar Escaneados).`;
+                return;
+            }
+
+            let actualizan = 0, nuevos = 0, promueveFS = 0, conCant = 0;
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                const idReal = buscarIdRealEnBase(it.cod);
+                if (idReal) {
+                    actualizan++;
+                    const ex = masterMap.get(idReal);
+                    if (ex && ex.fs) promueveFS++;
+                } else {
+                    nuevos++;
+                }
+                if (it.cant !== null && it.cant > 0) conCant++;
+            }
+
+            box.style.display = 'block';
+            box.style.background = '#e6f9f7';
+            box.style.border = '1px solid #99f6e4';
+            box.style.color = '#0f766e';
+            box.innerHTML = `📦 <b>${items.length}</b> códigos listos &nbsp;|&nbsp; 🔄 <b>${actualizan}</b> actualizan Stock &nbsp;|&nbsp; 🆕 <b>${nuevos}</b> nuevos`
+                + (promueveFS > 0 ? `<br><span style="color:#b45309;">🚩 <b>${promueveFS}</b> pasan de Fuera de Stock a base oficial (conservando escaneos)</span>` : '')
+                + (conCant > 0 ? `<br>📝 <b>${conCant}</b> sumarán Cantidad Escaneada` : `<br><small style="color:#475569;">Solo se actualizará/agregará Stock (Sistema) sin alterar conteos existentes.</small>`)
+                + (ignoradas > 0 ? ` <small style="color:#64748b;">(${ignoradas} fila(s) omitida(s))</small>` : '');
+        }, 150);
+    };
+
+    window.cargarExcelEnLote = async (event) => {
+        const file = event.target.files[0];
+        if (!file) return;
+
+        try {
+            const buffer = await file.arrayBuffer();
+            const wb = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+            const sheet = wb.Sheets[wb.SheetNames[0]];
+            const rows = XLSX.utils.sheet_to_json(sheet, { header: 1 });
+
+            let headerIdx = -1;
+            let colCod = -1, colStock = -1, colCant = -1;
+
+            for (let i = 0; i < Math.min(rows.length, 25); i++) {
+                const row = rows[i];
+                if (!row || row.length === 0) continue;
+                for (let j = 0; j < row.length; j++) {
+                    const cell = String(row[j] || '').trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+                    if (cell === 'variante' || cell.includes('variante') || cell === 'codigo' || cell === 'sku') colCod = j;
+                    else if (cell.includes('physical quantity') || cell === 'stock' || cell === 'sistema' || cell === 'meta' || cell === 'teorico') colStock = j;
+                    else if (cell === 'encontrado' || cell === 'encontrados' || cell === 'escaneado' || cell === 'escaneados' || cell === 'cantidad' || cell === 'fisico') colCant = j;
+                }
+                if (colCod !== -1 && colStock !== -1) {
+                    headerIdx = i;
+                    break;
+                }
+            }
+
+            let startRow = headerIdx !== -1 ? headerIdx + 1 : 0;
+            if (colCod === -1) colCod = 0;
+            if (colStock === -1) colStock = 1;
+
+            const lineasSalida = [];
+
+            for (let i = startRow; i < rows.length; i++) {
+                const row = rows[i];
+                if (!row || row.length === 0) continue;
+                const cod = row[colCod] !== undefined ? String(row[colCod]).trim() : '';
+                const stockVal = row[colStock] !== undefined ? parseFloat(row[colStock]) : NaN;
+                if (!cod || isNaN(stockVal) || stockVal < 0) continue;
+
+                const cantVal = (colCant !== -1 && row[colCant] !== undefined && String(row[colCant]).trim() !== '')
+                    ? String(row[colCant]).trim()
+                    : '';
+
+                if (cantVal !== '') {
+                    lineasSalida.push(`${cod}\t${stockVal}\t${cantVal}`);
+                } else {
+                    lineasSalida.push(`${cod}\t${stockVal}`);
+                }
+            }
+
+            if (lineasSalida.length === 0) {
+                alert("⚠️ No se encontraron códigos con Stock válido en el archivo Excel.");
+            } else {
+                document.getElementById('gestLoteTexto').value = lineasSalida.join('\n');
+                window.analizarLoteGestion();
+            }
+        } catch (err) {
+            console.error(err);
+            alert("❌ Error al leer el archivo Excel.");
+        } finally {
+            document.getElementById('inputExcelLote').value = '';
+        }
+    };
+
+    window.guardarLoteGestion = async () => {
+        if (operacionEnCurso) return;
+
+        const texto = document.getElementById('gestLoteTexto').value;
+        const op = document.getElementById('gestLoteOp').value.trim().toUpperCase() || 'ADMIN';
+        const { items } = parsearLineasLote(texto);
+
+        if (items.length === 0) {
+            alert("Pega al menos una fila válida (Código y Stock) o carga un archivo Excel.");
+            document.getElementById('gestLoteTexto').focus();
+            return;
+        }
+
+        if (!confirm(`¿Deseas aplicar estos ${items.length} códigos en la base de Dañados?\n\n• Los códigos existentes actualizarán su Stock (Sistema) sin alterar los conteos ya escaneados.\n• Los códigos nuevos se agregarán a la base y a todos los reportes.`)) {
+            return;
+        }
+
+        const btn = document.getElementById('btnGuardarLote');
+        const textoOriginal = btn.innerText;
+        operacionEnCurso = true;
+        btn.innerText = "⏳ PROCESANDO...";
+        btn.disabled = true;
+        btn.style.opacity = "0.7";
+
+        try {
+            const CHUNK_SIZE = 450;
+            const totalChunks = Math.ceil(items.length / CHUNK_SIZE);
+            let totalActualizados = 0;
+            let totalNuevos = 0;
+            let totalConConteo = 0;
+            let totalPromovidosFS = 0;
+
+            for (let c = 0; c < items.length; c += CHUNK_SIZE) {
+                const batch = writeBatch(db);
+                const limite = Math.min(c + CHUNK_SIZE, items.length);
+
+                for (let i = c; i < limite; i++) {
+                    const it = items[i];
+                    const idReal = buscarIdRealEnBase(it.cod);
+                    const itemActual = idReal ? masterMap.get(idReal) : null;
+
+                    if (itemActual) {
+                        const payload = { m: it.stock };
+                        if (itemActual.fs) {
+                            payload.fs = deleteField();
+                            totalPromovidosFS++;
+                        }
+                        if (it.cant !== null && it.cant > 0) {
+                            payload.a = increment(it.cant);
+                            payload.ops = arrayUnion(op);
+                            totalConConteo++;
+                        }
+                        batch.update(doc(db, "pedidos", idReal), payload);
+                        totalActualizados++;
+                    } else {
+                        const cantInicial = (it.cant !== null && it.cant > 0) ? it.cant : 0;
+                        const docIdNuevo = it.cod.toUpperCase();
+                        batch.set(doc(db, "pedidos", docIdNuevo), {
+                            m: it.stock,
+                            a: cantInicial,
+                            ops: cantInicial > 0 ? [op] : []
+                        });
+                        if (cantInicial > 0) totalConConteo++;
+                        totalNuevos++;
+                    }
+                }
+
+                if (totalChunks > 1) {
+                    btn.innerText = `⏳ GUARDANDO (${Math.floor(c / CHUNK_SIZE) + 1}/${totalChunks})...`;
+                }
+                await batch.commit();
+            }
+
+            alert(`✅ Lote aplicado correctamente en Dañados:\n• ${totalActualizados} códigos con Stock actualizado (conteos intactos)\n• ${totalNuevos} códigos nuevos agregados a la base`
+                + (totalPromovidosFS > 0 ? `\n• ${totalPromovidosFS} códigos pasaron de Fuera de Stock a base oficial` : '')
+                + (totalConConteo > 0 ? `\n• ${totalConConteo} códigos sumaron cantidad escaneada` : ''));
+
+            document.getElementById('gestLoteTexto').value = '';
+            document.getElementById('gestLoteResumen').style.display = 'none';
+        } catch (err) {
+            console.error(err);
+            alert("❌ Error al aplicar el lote en Firestore. Verifica tu conexión.");
+        } finally {
+            operacionEnCurso = false;
+            btn.innerText = textoOriginal;
+            btn.disabled = false;
+            btn.style.opacity = "1";
+        }
     };
 
     document.getElementById('btnLimpiar').onclick = async () => {
