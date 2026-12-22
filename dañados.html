@@ -126,7 +126,9 @@
     let ultimoTotalSkus = -1;
     let unsubPedidos = null;
     let unsubReset = null;
-    let unsubActivo = null;
+    let unsubConectado = null;
+    let unsubPermiso = null;
+    let disconnectActivoRef = null;
 
     const input = document.getElementById('scannerInput');
     const qInput = document.getElementById('quantityInput');
@@ -154,10 +156,19 @@
         if (unsubReset) { unsubReset(); unsubReset = null; }
         if (unsubPedidos) { unsubPedidos(); unsubPedidos = null; }
 
-        let initLoad = true;
-        unsubReset = onSnapshot(doc(db, "config", "reset"), () => {
-            if (!initLoad) location.reload();
-            initLoad = false;
+        // Ignorar disparos de caché local y recargar únicamente si el servidor cambió el valor real
+        let ultimoValorReset = undefined;
+        unsubReset = onSnapshot(doc(db, "config", "reset"), (snap) => {
+            if (snap.metadata.fromCache) return;
+            const valorActual = snap.exists() ? JSON.stringify(snap.data()) : null;
+            if (ultimoValorReset === undefined) {
+                ultimoValorReset = valorActual;
+                return;
+            }
+            if (valorActual !== ultimoValorReset) {
+                ultimoValorReset = valorActual;
+                location.reload();
+            }
         });
 
         baseLocal.clear();
@@ -183,6 +194,34 @@
             if (msg.innerText === "Conectando...") {
                 msg.innerText = "¡Listo para escanear!";
                 msg.className = "match";
+            }
+        });
+    }
+
+    function iniciarPresenciaYPermisos(usuario) {
+        if (unsubConectado) { unsubConectado(); unsubConectado = null; }
+        if (unsubPermiso) { unsubPermiso(); unsubPermiso = null; }
+
+        const refActivo = refDB(rtdb, 'usuarios_activos/' + usuario);
+        const refConectado = refDB(rtdb, '.info/connected');
+
+        // Restaura automáticamente la presencia tras microcortes de señal o reposo sin cerrar la sesión
+        unsubConectado = onValue(refConectado, (snap) => {
+            if (snap.val() === true && opNombre === usuario) {
+                disconnectActivoRef = onDisconnect(refActivo);
+                disconnectActivoRef.remove().catch(() => {});
+                set(refActivo, { app: 'Dañados', hora: new Date().toLocaleTimeString() }).catch(() => {});
+            }
+        });
+
+        // Expulsar únicamente si un administrador revoca el permiso o elimina el usuario en usuarios_auth
+        unsubPermiso = onValue(refDB(rtdb, 'usuarios_auth/' + usuario), (snap) => {
+            if (opNombre !== usuario) return;
+            const data = snap.val();
+            if (!snap.exists() || !data || !data.accesos || data.accesos.danados !== true) {
+                opNombre = "";
+                alert("Tu acceso al módulo de Dañados ha sido revocado.");
+                location.reload();
             }
         });
     }
@@ -251,18 +290,7 @@
                     input.focus();
 
                     iniciarSuscripcionesFirestore();
-
-                    const refActivo = refDB(rtdb, 'usuarios_activos/' + u);
-                    await set(refActivo, { app: 'Dañados', hora: new Date().toLocaleTimeString() });
-                    onDisconnect(refActivo).remove();
-
-                    if (unsubActivo) { unsubActivo(); unsubActivo = null; }
-                    unsubActivo = onValue(refActivo, (snap) => {
-                        if (!snap.exists() && opNombre !== "") {
-                            alert("Tu sesión ha sido cerrada.");
-                            location.reload();
-                        }
-                    });
+                    iniciarPresenciaYPermisos(u);
                 } else {
                     msj.innerText = "Credenciales incorrectas o sin permisos de Dañados";
                     msj.style.display = 'block';
@@ -288,9 +316,15 @@
             const usuarioSalir = opNombre;
             opNombre = "";
 
-            if (unsubActivo) { unsubActivo(); unsubActivo = null; }
+            if (unsubConectado) { unsubConectado(); unsubConectado = null; }
+            if (unsubPermiso) { unsubPermiso(); unsubPermiso = null; }
             if (unsubPedidos) { unsubPedidos(); unsubPedidos = null; }
             if (unsubReset) { unsubReset(); unsubReset = null; }
+
+            if (disconnectActivoRef) {
+                try { await disconnectActivoRef.cancel(); } catch (e) {}
+                disconnectActivoRef = null;
+            }
 
             if (wakeLock !== null) {
                 try { await wakeLock.release(); wakeLock = null; } catch (e) {}
